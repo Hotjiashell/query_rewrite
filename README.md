@@ -107,10 +107,19 @@ python retrieve_cases.py --concurrency 8 --output results/experiment-a.json
 python retrieve_cases.py --fusion-method score --top-k 5
 ```
 
-For the LLM settings, resolution priority is command-line option, then
-config-file value, then environment variable. All three prompt methods include
-`extra_body={"chat_template_kwargs": {"enable_thinking": false}}` on every
-model request.
+选择关闭思考的方式（命令行 `--model-type` 优先于配置 `llm.model_type`）。
+
+| 参数值 | 请求行为 |
+| --- | --- |
+| `qwen3.5`（默认） | 发送 `chat_template_kwargs.enable_thinking=false`。使用该模板硬开关的 Qwen3 服务也可选择此项。 |
+| `qwen3` | 在用户提示词末尾追加 `/no_think`，适用于支持软开关的 Qwen3 混合版。 |
+| `qwen3-instruct` | 直接发送提示词，适用于原生非思考的 Qwen3-Instruct-2507。 |
+
+```bash
+python evaluate.py generate --model Qwen/Qwen3-8B --model-type qwen3
+```
+
+`--model` 仍填写部署端识别的模型名。`Qwen3-Thinking-2507` 仅支持思考模式。详见 [Qwen3 官方文档](https://github.com/QwenLM/Qwen3)。
 
 ## 新检索接口转接服务
 

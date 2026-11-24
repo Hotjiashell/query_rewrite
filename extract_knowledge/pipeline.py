@@ -30,6 +30,9 @@ if not __package__:
     sys.path.insert(0, str(ROOT))
 
 
+from model_request import DEFAULT_MODEL_TYPE, MODEL_TYPES, non_thinking_request, validate_model_type
+
+
 def read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
@@ -273,9 +276,13 @@ class Model:
         if getattr(args, 'research', {}).get('enabled') and 'research' not in self.templates:
             raise ValueError('提示词文件缺少 research 阶段')
         self.model = llm["model_name"]
+        model_type = llm.get("model_type", DEFAULT_MODEL_TYPE)
+        validate_model_type(model_type)
         self.client = OpenAI(base_url=llm["base_url"], api_key=llm["api_key"],
                              timeout=args.timeout, max_retries=0)
         self.identity = {k: llm[k] for k in ("base_url", "model_name", "temperature")}
+        if model_type != DEFAULT_MODEL_TYPE:
+            self.identity["model_type"] = model_type
 
     def task(self, stage, data):
         data = model_input(stage, data)
@@ -287,6 +294,8 @@ class Model:
                             self.feedback_query_template)
         else:
             prompt = templates[stage].replace("{input}", json.dumps(data, ensure_ascii=False))
+        request = non_thinking_request(prompt, self.identity.get("model_type", DEFAULT_MODEL_TYPE))
+        prompt = request["messages"][0]["content"]
         key = digest([stage, prompt, self.identity, self.args.max_tokens])
         path = Path(self.args.output_dir) / "calls" / stage / f"{key}.json"
         if self.args.resume and path.exists():
@@ -308,9 +317,9 @@ class Model:
             raw = None
             try:
                 response = self.client.chat.completions.create(
-                    model=self.model, messages=[{"role": "user", "content": prompt}],
+                    model=self.model,
                     temperature=self.identity["temperature"], max_tokens=self.args.max_tokens,
-                    extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+                    **request)
                 raw = response.choices[0].message.content
                 if response.choices[0].finish_reason == "length":
                     raise ValueError("模型输出被截断，调大 --max-tokens")
@@ -566,6 +575,7 @@ def main(argv=None):
     parser.add_argument("--config", default=str(HERE / "config.json"), help="配置文件，默认 extract_knowledge/config.json")
     parser.add_argument("--base-url")
     parser.add_argument("--model")
+    parser.add_argument("--model-type", choices=MODEL_TYPES, help="关闭思考的方式，默认 qwen3.5")
     parser.add_argument("--api-key")
     parser.add_argument("--concurrency", type=int, default=None)
     parser.add_argument("--timeout", type=float, default=None)
@@ -635,7 +645,9 @@ def main(argv=None):
         llm = {"base_url": args.base_url or section.get("base_url") or os.getenv("OPENAI_BASE_URL"),
                "model_name": args.model or section.get("model_name") or os.getenv("OPENAI_MODEL"),
                "api_key": args.api_key or section.get("api_key") or os.getenv(section.get("api_key_env") or "OPENAI_API_KEY"),
-               "temperature": section.get("temperature", 0.0)}
+               "temperature": section.get("temperature", 0.0),
+               "model_type": args.model_type or section.get("model_type", DEFAULT_MODEL_TYPE)}
+        validate_model_type(llm["model_type"])
         for key in ("base_url", "model_name", "api_key"):
             if not isinstance(llm[key], str) or not llm[key].strip():
                 raise ValueError(f"缺少模型配置：{key}")

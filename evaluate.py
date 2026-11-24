@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
 
+from model_request import DEFAULT_MODEL_TYPE, MODEL_TYPES
 from gen_query import (
     CUSTOM_METHODS,
     SUPPORTED_QUERY_METHODS,
@@ -312,6 +313,7 @@ def build_query_artifact(
     concurrency: int,
     method: str = "baseline",
     prompt_file: str | None = None,
+    model_type: str = DEFAULT_MODEL_TYPE,
 ) -> dict[str, Any]:
     """Build the first-stage artifact, deliberately excluding dialogue and keys."""
 
@@ -326,6 +328,7 @@ def build_query_artifact(
             "generator": canonical_method,
             "method": canonical_method,
             "model_name": model_name,
+            "model_type": model_type,
             "input_path": str(input_path),
             "concurrency": concurrency,
             "prompt_file": prompt_file,
@@ -923,6 +926,7 @@ def _resolve_llm_config(args: argparse.Namespace, config: Mapping[str, Any]) -> 
         raise ValueError("configuration value 'llm.api_key_env' must be a non-empty string")
     configured_key = os.getenv(configured_key_env.strip()) if configured_key_env else None
     return LLMConfig(
+        model_type=_first_defined(getattr(args, "model_type", None), llm_section.get("model_type"), DEFAULT_MODEL_TYPE),
         base_url=_string_setting(
             "llm.base_url",
             _first_defined(args.base_url, llm_section.get("base_url"), os.getenv("OPENAI_BASE_URL")),
@@ -1042,6 +1046,7 @@ def parse_args(
         help="Override retrieval.concurrency in all mode",
     )
     parser.add_argument("--base-url", help="Override llm.base_url for the generate stage")
+    parser.add_argument("--model-type", choices=MODEL_TYPES, help="Thinking control for query generation (default: qwen3.5)")
     parser.add_argument("--model", help="Override llm.model_name for the generate stage")
     parser.add_argument("--api-key", help="Override llm.api_key for the generate stage")
     parser.add_argument("--temperature", type=float, help="Override llm.temperature (0 to 2) for the generate stage")
@@ -1096,6 +1101,7 @@ def _run_generate(args: argparse.Namespace) -> int:
         records,
         input_path=config.input_path,
         model_name=config.llm.model_name,
+        model_type=config.llm.model_type,
         concurrency=config.concurrency,
         method=config.method,
         prompt_file=config.prompt_file,
@@ -1197,6 +1203,7 @@ def _run_all(args: argparse.Namespace) -> int:
         generated_records,
         input_path=generation_config.input_path,
         model_name=generation_config.llm.model_name,
+        model_type=generation_config.llm.model_type,
         concurrency=generation_config.concurrency,
         method=generation_config.method,
         prompt_file=generation_config.prompt_file,

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from model_request import DEFAULT_MODEL_TYPE, non_thinking_request, validate_model_type
 from prompt import BASELINE_PROMPT, METHOD_V1_PROMPT, MULTI_QUERY_PROMPT
 
 
@@ -69,8 +70,10 @@ class LLMConfig:
     model_name: str
     api_key: str
     temperature: float = 0.0
+    model_type: str = DEFAULT_MODEL_TYPE
 
     def validate(self) -> None:
+        validate_model_type(self.model_type)
         missing = [
             name
             for name, value in (
@@ -198,16 +201,14 @@ def _call_model(
     model_name: str,
     prompt: str,
     temperature: float,
+    model_type: str,
 ) -> str:
     """Call the chat-completions endpoint with thinking disabled and return its text."""
 
     response = client.chat.completions.create(
         model=model_name,
-        messages=[{"role": "user", "content": prompt}],
         temperature=temperature,
-        extra_body={
-            "chat_template_kwargs": {"enable_thinking": False},
-        },
+        **non_thinking_request(prompt, model_type),
     )
     try:
         return response.choices[0].message.content
@@ -250,11 +251,13 @@ class _PromptGeneratorBase:
         method: str,
         temperature: float = 0.0,
         prompt_template: str | None = None,
+        model_type: str = DEFAULT_MODEL_TYPE,
     ) -> None:
         if not model_name or not model_name.strip():
             raise ValueError("model_name must not be empty")
         self._client = client
         self._model_name = model_name
+        self._model_type = model_type
         self._method = normalize_query_method(method)
         if not isinstance(temperature, (int, float)) or isinstance(temperature, bool) or not 0 <= temperature <= 2:
             raise ValueError("temperature must be between 0 and 2")
@@ -285,7 +288,7 @@ class PromptQueryGenerator(_PromptGeneratorBase, QueryGenerator):
 
     def generate(self, dialogue: str) -> str:
         prompt = self._render_prompt(dialogue)
-        content = _call_model(self._client, self._model_name, prompt, self._temperature)
+        content = _call_model(self._client, self._model_name, prompt, self._temperature, self._model_type)
         return extract_query(content)
 
 
@@ -294,30 +297,34 @@ class PromptMultiQueryGenerator(_PromptGeneratorBase, MultiQueryGenerator):
 
     def generate_queries(self, dialogue: str) -> list[str]:
         prompt = self._render_prompt(dialogue)
-        content = _call_model(self._client, self._model_name, prompt, self._temperature)
+        content = _call_model(self._client, self._model_name, prompt, self._temperature, self._model_type)
         return extract_queries(content)
 
 
 class BaselineQueryGenerator(PromptQueryGenerator):
     """One-shot baseline defined by ``prompt.BASELINE_PROMPT``."""
 
-    def __init__(self, client: ChatCompletionsClient, model_name: str) -> None:
-        super().__init__(client, model_name, "baseline")
+    def __init__(
+        self, client: ChatCompletionsClient, model_name: str, *, model_type: str = DEFAULT_MODEL_TYPE
+    ) -> None:
+        super().__init__(client, model_name, "baseline", model_type=model_type)
 
     @classmethod
     def from_config(cls, config: LLMConfig) -> "BaselineQueryGenerator":
-        return cls(build_openai_client(config), config.model_name)
+        return cls(build_openai_client(config), config.model_name, model_type=config.model_type)
 
 
 class MethodV1QueryGenerator(PromptQueryGenerator):
     """Prompt-improved query generator defined by ``prompt.METHOD_V1_PROMPT``."""
 
-    def __init__(self, client: ChatCompletionsClient, model_name: str) -> None:
-        super().__init__(client, model_name, "method_v1")
+    def __init__(
+        self, client: ChatCompletionsClient, model_name: str, *, model_type: str = DEFAULT_MODEL_TYPE
+    ) -> None:
+        super().__init__(client, model_name, "method_v1", model_type=model_type)
 
     @classmethod
     def from_config(cls, config: LLMConfig) -> "MethodV1QueryGenerator":
-        return cls(build_openai_client(config), config.model_name)
+        return cls(build_openai_client(config), config.model_name, model_type=config.model_type)
 
 
 def create_query_generator(
@@ -336,17 +343,17 @@ def create_query_generator(
 
     normalized = normalize_query_method(method)
     client = build_openai_client(config)
+    prompt_template = None
     if normalized in CUSTOM_METHODS:
         if not prompt_file or not prompt_file.strip():
             raise ValueError(f"prompt_file is required for the '{normalized}' method")
         prompt_template = load_prompt_template(prompt_file)
-        if normalized == CUSTOM_MULTI_METHOD:
-            return PromptMultiQueryGenerator(
-                client, config.model_name, normalized, prompt_template=prompt_template
-            )
-        return PromptQueryGenerator(
-            client, config.model_name, normalized, prompt_template=prompt_template
-        )
-    if normalized == "multi_query":
-        return PromptMultiQueryGenerator(client, config.model_name, normalized)
-    return PromptQueryGenerator(client, config.model_name, normalized)
+    generator_class = (
+        PromptMultiQueryGenerator
+        if normalized in ("multi_query", CUSTOM_MULTI_METHOD)
+        else PromptQueryGenerator
+    )
+    return generator_class(
+        client, config.model_name, normalized,
+        prompt_template=prompt_template, model_type=config.model_type,
+    )

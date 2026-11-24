@@ -40,7 +40,7 @@ python3 -m extract_knowledge --config extract_knowledge/config.production.json
 
 命令行参数仍可覆盖配置，例如 `--concurrency 32`、`--no-resume`。优先级为：显式命令行参数 > 配置文件 > 默认值（模型连接参数再回退到环境变量）。命令行显式传入的相对路径仍相对于当前工作目录。
 
-模型配置兼容 evaluate.py 的 `llm` 配置节；仅含 llm 的旧配置仍可配合命令行输入使用。依赖根目录 requirements.txt 的 openai 包，与 evaluate.py 一样发送 `chat_template_kwargs.enable_thinking=false`。密钥不写入过程文件。
+模型配置兼容 evaluate.py 的 `llm` 配置节；仅含 llm 的旧配置仍可配合命令行输入使用。依赖根目录 requirements.txt 的 openai 包。与 evaluate.py 共用 [关闭思考选项](../README.md)，例如 `python -m extract_knowledge --model Qwen/Qwen3-8B --model-type qwen3`。命令行优先于 `llm.model_type`，默认 `qwen3.5`。密钥不写入过程文件。
 
 输入必须是 collect_badcases.py 输出的 `badcase_report`。不会修改输入或原提示词，也不会调用检索服务。
 
@@ -103,7 +103,7 @@ embedding 分批并行、显示批次进度，检查返回索引、维度和有�
 
 融合结果保留 aliases，已有知识过滤和知识抽取都能看到这些名称。记录按 ID 取并集，多个别名共享的对话只计一次，合并后重新排序。默认数量阈值 1 在模型融合后执行：单样本原始簇可参与融合，融合后去重对话数仍不超过 1 的簇才丢弃。
 
-新增过程文件：`04_merge_candidates.json` 保存候选组及相似度边，`04_merge_results.json` 保存模型判断，`04_merged_keyword_clusters.json` 保存融合后的簇和别名。融合调用并行运行、显示进度、重试并保存检查点。keywords 和 merge 提示词允许先输出分析再给出 JSON 代码块，解析器读取最后一个 JSON 代码块作为最终分组；原始完整响应保存在 calls 中。接口 enable_thinking 仍为 false，与通过提示词先输出分析的方式独立。
+新增过程文件：`04_merge_candidates.json` 保存候选组及相似度边，`04_merge_results.json` 保存模型判断，`04_merged_keyword_clusters.json` 保存融合后的簇和别名。融合调用并行运行、显示进度、重试并保存检查点。keywords 和 merge 提示词允许先输出分析再给出 JSON 代码块，解析器读取最后一个 JSON 代码块作为最终分组；原始完整响应保存在 calls 中。接口的思考控制由 model_type 决定，与提示词要求输出分析的方式独立。
 
 ## 模型输入字段
 
