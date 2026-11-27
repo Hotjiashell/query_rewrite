@@ -532,13 +532,14 @@ def run(args, llm):
         else:
             from feedback import refine
         reviewer = Model(args, args.review_llm)
+        query_model = Model(args, args.feedback_query_llm)
         save(out / "feedback_prompt_templates.json", {k: model.templates[k] for k in ("feedback_review", "feedback_revise")})
         save(out / "knowledge_initial.json", entries)
         limit = feedback.get('max_entries', 0)
         feedback_selected = min(limit, len(entries)) if limit else len(entries)
         feedback_skipped = len(entries) - feedback_selected
         entries, feedback_rejected, feedback_errors = refine(
-            entries, kept, model, reviewer, feedback, knowledge, save, out)
+            entries, kept, model, reviewer, feedback, knowledge, save, out, query_model=query_model)
     save(out / "knowledge.json", entries)
     (out / "knowledge.txt").write_text("\n".join(f"{i}. {r['knowledge'].strip()}" for i, r in enumerate(entries, 1)) + "\n", encoding="utf-8")
     failures = sum(r['status'] != 'success' or r.get('candidate_embedding_failed', False)
@@ -692,6 +693,9 @@ def main(argv=None):
         review_config = config.get("review_llm", {})
         if not isinstance(review_config, dict):
             raise ValueError("review_llm 必须为对象")
+        query_config = config.get("feedback_query_llm", {})
+        if not isinstance(query_config, dict):
+            raise ValueError("feedback_query_llm 必须为对象")
         args.feedback = {"enabled": False, "max_entries": 0, "max_rounds": 3, "top_k": 10, "min_recall": 1.0,
                          "timeout": 30, "concurrency": args.concurrency, **feedback}
         if args.feedback_max_entries is not None:
@@ -729,6 +733,13 @@ def main(argv=None):
                 raise ValueError("review_llm 必须为对象")
             args.review_llm = {**llm, **{k: v for k, v in review.items() if k in llm and v}}
             args.review_llm["api_key"] = review.get("api_key") or os.getenv(review.get("api_key_env") or "OPENAI_API_KEY") or llm["api_key"]
+            args.feedback_query_llm = {
+                **llm,
+                **{key: query_config[key] for key in ("base_url", "model_name", "model_type") if query_config.get(key)},
+                "temperature": query_config.get("temperature", llm["temperature"]),
+                "api_key": query_config.get("api_key") or os.getenv(query_config.get("api_key_env") or "") or llm["api_key"],
+            }
+            validate_model_type(args.feedback_query_llm["model_type"])
         return run(args, llm)
     except KeyboardInterrupt:
         print("\n运行中断。已落盘的调用可通过 --resume 复用。", file=sys.stderr)

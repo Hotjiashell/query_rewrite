@@ -11,7 +11,11 @@ class FeedbackTests(unittest.TestCase):
                  'gt_case_title': '目标标题', 'gt_case_content': '依据', 'queries': ['历史query']} for i in range(12)]
         calls = []
         class Model:
+            def __init__(self, expected_stage):
+                self.expected_stage = expected_stage
+
             def task(self, stage, data):
+                assert stage == self.expected_stage
                 calls.append(stage)
                 if stage == 'feedback_query':
                     assert set(data) == {'knowledge', 'chat_content'}
@@ -41,9 +45,9 @@ class FeedbackTests(unittest.TestCase):
             knowledge_file.write_text('已有知识')
             result = refine([{'cluster_id': f'cluster{i}', 'knowledge': '罗列现象'} for i in range(entry_count)],
                             [{'id': f'cluster{i}', 'keyword': '内部词', 'desc': '描述解释', 'records': rows}
-                             for i in range(entry_count)], Model(), Model(),
+                             for i in range(entry_count)], Model("feedback_revise"), Model("feedback_review"),
                             {'max_entries': max_entries, 'max_rounds': 2, 'top_k': 10, 'min_recall': 1, 'concurrency': 2, 'timeout': 1, 'prompt_file': str(prompt_file), 'knowledge_file': str(knowledge_file)},
-                            '', save, Path(directory), retrieve)
+                            '', save, Path(directory), retrieve, query_model=Model('feedback_query'))
             import json
             history = json.loads((Path(directory) / '08_feedback_results.json').read_text())
             skipped = json.loads((Path(directory) / 'feedback_skipped_knowledge.json').read_text())

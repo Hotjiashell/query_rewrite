@@ -235,6 +235,8 @@ k 必须是非负整数；k=0 时只放已有知识，超过新知识总数时�
 
 顶层 review_llm 可配置 base_url、model_name、api_key/api_key_env、temperature，未指定的模型连接字段继承 llm。要使用不同的评审模型，请显式填写 model_name，默认配置中的空字段会回退主模型。反馈提示词统一在 prompts.md 的 feedback_review 和 feedback_revise 段，可通过 prompts_file 切换；保留每段唯一的 {input} 占位符。
 
+顶层 `feedback_query_llm` 控制第二道评审的 query 生成。只切换模型时可只填 `model_name`。也可配置 `base_url`、`api_key` 或 `api_key_env`、`temperature` 和 `model_type`。示例配置通过 `FEEDBACK_QUERY_API_KEY` 读取独立密钥。未设置的字段继承主 `llm`，兼容已有配置。实际使用的 query 模型记录在 `feedback_evaluation_settings.json` 的 `query_llm` 字段中。
+
 新增产物：knowledge_initial.json 保存原始抽取；08_feedback_results.json 保存参与反馈条目的每轮知识、评审、query、实际检索和命中结果；feedback_rejected_knowledge.json 保存未通过条目；feedback_prompt_templates.json 保存模板快照。最终 knowledge.json/txt 包含双重验证通过的知识，以及因 max_entries 限制跳过反馈的原始知识；参与验证但未通过或服务失败会令 summary.partial=true 并返回1。全部通过只代表在这些聚类样本上的验证结果，仍需独立样本评估泛化效果。
 
 离线回归：`python3 -m unittest extract_knowledge.test_feedback extract_knowledge.test_pipeline`。

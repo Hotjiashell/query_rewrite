@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
 
 
-def refine(entries, clusters, model, reviewer, settings, existing, save, out, retrieve=None):
+def refine(entries, clusters, model, reviewer, settings, existing, save, out, retrieve=None, *, query_model=None):
     from evaluate import DialogueSample, QueryGenerationRunner, RetrievalEvaluator, SearchRetriever
     from gen_query import MultiQueryGenerator
     if __package__:
@@ -21,9 +21,12 @@ def refine(entries, clusters, model, reviewer, settings, existing, save, out, re
         raise ValueError('feedback.prompt_file 必须包含 {knowledge}')
     if '{dialogue}' not in template:
         template += '\n当前对话：\n{dialogue}'
-    model.feedback_query_template = template
+    if query_model is None:
+        query_model = model
+    query_model.feedback_query_template = template
     existing = Path(settings['knowledge_file']).read_text(encoding='utf-8')
     save(out / 'feedback_evaluation_settings.json', {
+        'query_llm': getattr(query_model, 'identity', None),
         'prompt_template': template, 'existing_knowledge': existing,
         'fusion_method': settings.get('fusion_method', 'round_robin'), 'top_k': settings['top_k'],
         'max_entries': limit, 'selected_count': len(selected), 'skipped_count': len(skipped)})
@@ -51,7 +54,7 @@ def refine(entries, clusters, model, reviewer, settings, existing, save, out, re
             review = reviewer.task('feedback_review', {'knowledge': current['knowledge'], 'examples': review_examples})
             class Generator(MultiQueryGenerator):
                 def generate_queries(self, dialogue):
-                    response = model.task('feedback_query', {'knowledge': '\n'.join(part for part in (existing, current['knowledge']) if part.strip()),
+                    response = query_model.task('feedback_query', {'knowledge': '\n'.join(part for part in (existing, current['knowledge']) if part.strip()),
                                                              'chat_content': dialogue})
                     if response['status'] != 'success':
                         raise ValueError('query_generation_failed')
