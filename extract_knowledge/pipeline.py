@@ -576,7 +576,7 @@ def main(argv=None):
     parser.add_argument("--config", default=str(HERE / "config.json"), help="配置文件，默认 extract_knowledge/config.json")
     parser.add_argument("--base-url")
     parser.add_argument("--model")
-    parser.add_argument("--model-type", choices=MODEL_TYPES, help="关闭思考的方式，默认 qwen3.5")
+    parser.add_argument("--model-type", choices=MODEL_TYPES, help="思考控制方式，未配置时用 qwen3.5，显式指定 default 时沿用服务端设置")
     parser.add_argument("--api-key")
     parser.add_argument("--concurrency", type=int, default=None)
     parser.add_argument("--timeout", type=float, default=None)

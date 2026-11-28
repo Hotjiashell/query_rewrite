@@ -1,7 +1,7 @@
 """Build chat request fields for the selected thinking control."""
 
 DEFAULT_MODEL_TYPE = "qwen3.5"
-MODEL_TYPES = (DEFAULT_MODEL_TYPE, "qwen3", "qwen3-instruct")
+MODEL_TYPES = (DEFAULT_MODEL_TYPE, "qwen3", "qwen3-instruct", "default")
 
 
 def validate_model_type(model_type: str) -> None:
