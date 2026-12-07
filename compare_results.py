@@ -169,10 +169,16 @@ def compare_result_artifacts(
         elif not first_hit and not second_hit:
             both_miss_count += 1
         elif first_hit and not second_hit:
+            chat_content = first.get("chat_content")
+            if not isinstance(chat_content, str) or not chat_content.strip():
+                chat_content = second.get("chat_content") if second is not None else None
+            if not isinstance(chat_content, str) or not chat_content.strip():
+                chat_content = None
             target_records.append(
                 {
                     "sample_index": first.get("sample_index") if first else second.get("sample_index"),
                     "call_sno": first.get("call_sno") if first else second.get("call_sno"),
+                    "chat_content": chat_content,
                     "expected_case_id": first.get("expected_case_id")
                     if first
                     else second.get("expected_case_id"),
