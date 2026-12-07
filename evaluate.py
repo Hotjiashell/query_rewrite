@@ -43,6 +43,7 @@ METRIC_CUTOFFS = (1, 3, 5, 10)
 TOP_KEY_PATTERN = re.compile(r"^top(\d+)$", re.IGNORECASE)
 QUERY_ARTIFACT_TYPE = "generated_queries"
 RETRIEVAL_ARTIFACT_TYPE = "retrieval_evaluation"
+TWO_ROUND_ARTIFACT_TYPE = "two_round_retrieval_evaluation"
 
 
 class Retriever(Protocol):
@@ -154,6 +155,47 @@ def _load_json(path: str | Path, description: str) -> Any:
         raise ValueError(f"could not read {description}: {source_path}: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise ValueError(f"{description} is not valid JSON: {source_path}: {exc}") from exc
+
+
+def load_retrieval_result(
+    path: str | Path, *, after_exclusion: bool = False
+) -> Mapping[str, Any]:
+    """Read a retrieval result, using the pre-exclusion ranking by default."""
+
+    payload = _load_json(path, "result file")
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"result file root must be a JSON object: {path}")
+    records = payload.get("records")
+    if not isinstance(records, list):
+        raise ValueError(f"result artifact 'records' must be an array: {path}")
+
+    artifact_type = payload.get("artifact_type")
+    if artifact_type == RETRIEVAL_ARTIFACT_TYPE:
+        if after_exclusion:
+            raise ValueError("--after-exclusion requires a two-round final result")
+        return payload
+
+    config = payload.get("configuration")
+    legacy = (
+        artifact_type is None
+        and isinstance(config, Mapping)
+        and "second_round_retrieval" in config
+        and "before_exclusion_metrics" in payload
+        and "after_exclusion_metrics" in payload
+    )
+    if artifact_type != TWO_ROUND_ARTIFACT_TYPE and not legacy:
+        raise ValueError(f"input is not a retrieval evaluation artifact: {path}")
+
+    if after_exclusion != legacy:
+        variant = "after_exclusion" if after_exclusion else "before_exclusion"
+        selected_records = []
+        for position, record in enumerate(records):
+            view = record.get(variant) if isinstance(record, Mapping) else None
+            if not isinstance(view, Mapping):
+                raise ValueError(f"record {position} in {path} has no {variant} result")
+            selected_records.append({**record, **view})
+        records = selected_records
+    return {**payload, "artifact_type": TWO_ROUND_ARTIFACT_TYPE, "records": records}
 
 
 def _normalise_optional_string(value: Any) -> str | None:

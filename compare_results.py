@@ -13,39 +13,16 @@ or API metadata are never propagated from the source files.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from evaluate import RETRIEVAL_ARTIFACT_TYPE, write_json_atomically
+from evaluate import load_retrieval_result, write_json_atomically
 
 
 DEFAULT_CUTOFF = 10
 SUPPORTED_CUTOFFS = (1, 3, 5, 10)
-
-
-def _load_result_artifact(path: str | Path) -> Mapping[str, Any]:
-    source = Path(path)
-    try:
-        payload = json.loads(source.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise ValueError(f"result file does not exist: {source}") from exc
-    except OSError as exc:
-        raise ValueError(f"could not read result file {source}: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"result file is not valid JSON: {source}: {exc}") from exc
-
-    if not isinstance(payload, Mapping):
-        raise ValueError(f"result file root must be a JSON object: {source}")
-    if payload.get("artifact_type") != RETRIEVAL_ARTIFACT_TYPE:
-        raise ValueError(
-            f"input is not a '{RETRIEVAL_ARTIFACT_TYPE}' artifact: {source}"
-        )
-    if not isinstance(payload.get("records"), list):
-        raise ValueError(f"result artifact 'records' must be an array: {source}")
-    return payload
 
 
 def _record_key(record: Mapping[str, Any], position: int) -> tuple[str, Any]:
@@ -90,6 +67,7 @@ def _normalise_trace(raw_trace: Any) -> list[dict[str, Any]]:
                 "rank": rank,
                 "case_id": str(case_id),
                 "case_title": str(item.get("case_title") or ""),
+                **({"source": item["source"]} if isinstance(item.get("source"), str) else {}),
             }
         )
     return sorted(trace, key=lambda item: item["rank"])
@@ -145,6 +123,11 @@ def _safe_record(record: Mapping[str, Any] | None, cutoff: int) -> dict[str, Any
         "union_matched_rank": record.get("union_matched_rank")
         if isinstance(record.get("union_matched_rank"), int)
         and not isinstance(record.get("union_matched_rank"), bool) else None,
+        **({
+            "first_round_query": record.get("first_round_query"),
+            "first_round_queries": record.get("first_round_queries"),
+            "first_round_matched_rank": record.get("first_round_matched_rank"),
+        } if "first_round_query" in record else {}),
     }
 
 
@@ -158,8 +141,8 @@ def compare_result_artifacts(
 
     if cutoff < 1:
         raise ValueError("cutoff must be greater than zero")
-    first_payload = _load_result_artifact(first_path)
-    second_payload = _load_result_artifact(second_path)
+    first_payload = load_retrieval_result(first_path)
+    second_payload = load_retrieval_result(second_path)
     first_records = _index_records(first_payload, first_path)
     second_records = _index_records(second_payload, second_path)
 
@@ -241,8 +224,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Find samples recalled by the first result file but missed by the second."
     )
-    parser.add_argument("first", help="First retrieval-evaluation JSON (the method expected to win)")
-    parser.add_argument("second", help="Second retrieval-evaluation JSON")
+    parser.add_argument("first", help="First retrieval-evaluation JSON or two-round final_results.json")
+    parser.add_argument("second", help="Second retrieval-evaluation JSON or two-round final_results.json")
     parser.add_argument(
         "--cutoff",
         type=int,

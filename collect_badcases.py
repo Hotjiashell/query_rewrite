@@ -7,8 +7,7 @@ ground-truth case happens to appear in the retrieval trace:
 
     python collect_badcases.py \
         results/method_v1.json \
-        data/case_example.json \
-        --output results/badcases.json
+        data/case_example.json
 
 Only the compact fields needed for case review are copied into the report;
 arbitrary fields such as case content are never propagated.
@@ -25,40 +24,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from evaluate import QUERY_ARTIFACT_TYPE, RETRIEVAL_ARTIFACT_TYPE, write_json_atomically, calculate_annotated_metrics
-from evaluate_two_rounds import TWO_ROUND_ARTIFACT_TYPE
+from evaluate import (
+    QUERY_ARTIFACT_TYPE,
+    TWO_ROUND_ARTIFACT_TYPE,
+    calculate_annotated_metrics,
+    load_retrieval_result,
+    write_json_atomically,
+)
 
 
 DEFAULT_CUTOFF = 10
-
-
-def _load_result_artifact(path: str | Path) -> Mapping[str, Any]:
-    source = Path(path)
-    try:
-        payload = json.loads(source.read_text(encoding="utf-8"))
-    except FileNotFoundError as exc:
-        raise ValueError(f"result file does not exist: {source}") from exc
-    except OSError as exc:
-        raise ValueError(f"could not read result file {source}: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"result file is not valid JSON: {source}: {exc}") from exc
-
-    if not isinstance(payload, Mapping):
-        raise ValueError(f"result file root must be a JSON object: {source}")
-    if payload.get("artifact_type") not in (RETRIEVAL_ARTIFACT_TYPE, TWO_ROUND_ARTIFACT_TYPE):
-        config = payload.get("configuration")
-        if (
-            payload.get("artifact_type") is not None
-            or not isinstance(config, Mapping)
-            or "second_round_retrieval" not in config
-            or "before_exclusion_metrics" not in payload
-            or "after_exclusion_metrics" not in payload
-        ):
-            raise ValueError(f"input is not a retrieval evaluation artifact: {source}")
-        payload = {**payload, "artifact_type": TWO_ROUND_ARTIFACT_TYPE, "legacy_exclusion_order": True}
-    if not isinstance(payload.get("records"), list):
-        raise ValueError(f"result artifact 'records' must be an array: {source}")
-    return payload
 
 
 def _load_query_records(
@@ -193,22 +168,9 @@ def collect_badcases(
 
     if cutoff < 1:
         raise ValueError("cutoff must be greater than zero")
-    result_payload = _load_result_artifact(results_path)
+    result_payload = load_retrieval_result(results_path, after_exclusion=after_exclusion)
     two_rounds = result_payload["artifact_type"] == TWO_ROUND_ARTIFACT_TYPE
-    if after_exclusion and not two_rounds:
-        raise ValueError("--after-exclusion requires a two-round final result")
     records = result_payload["records"]
-    if two_rounds:
-        legacy = result_payload.get("legacy_exclusion_order", False)
-        if after_exclusion != legacy:
-            variant = "after_exclusion" if after_exclusion else "before_exclusion"
-            selected_records = []
-            for position, record in enumerate(records):
-                view = record.get(variant) if isinstance(record, Mapping) else None
-                if not isinstance(view, Mapping):
-                    raise ValueError(f"record {position} in {results_path} has no {variant} result")
-                selected_records.append({**record, **view})
-            records = selected_records
     case_summary = load_case_summary(case_summary_path)
     query_records = _load_query_records(result_payload, results_path)
 
@@ -333,25 +295,29 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset", help="Annotated dataset used by evaluate_annotated.py")
     parser.add_argument("--after-exclusion", action="store_true",
                         help="Collect misses from the after-exclusion ranking in a two-round result")
-    parser.add_argument("--output", required=True, help="Output JSON report path")
+    parser.add_argument("--output", type=Path, help="Output JSON report path (default: badcase.json next to results)")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    output = args.output or Path(args.results).with_name("badcase.json")
     try:
+        input_paths = (args.results, args.case_summary, args.dataset)
+        if output.resolve() in {Path(path).resolve() for path in input_paths if path is not None}:
+            raise ValueError("output must not overwrite an input file; specify a different --output")
         report = collect_badcases(args.results, args.case_summary, cutoff=args.cutoff,
                                   retrievable_only=args.retrievable_only, dataset_path=args.dataset,
                                   after_exclusion=args.after_exclusion)
-        write_json_atomically(report, args.output)
+        write_json_atomically(report, output)
         summary = report["summary"]
         print(
             "Badcase collection complete: "
             f"total={summary['total_records']} badcases={summary['badcase_count']} "
-            f"unresolved_gt_case={summary['unresolved_gt_case_count']} output={args.output}"
+            f"unresolved_gt_case={summary['unresolved_gt_case_count']} output={output}"
         )
         return 0
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:
         print(f"Badcase collection failed: {exc}", file=sys.stderr)
         return 2
 

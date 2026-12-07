@@ -23,7 +23,6 @@ from model_request import MODEL_TYPES
 
 
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
-TWO_ROUND_ARTIFACT_TYPE = "two_round_retrieval_evaluation"
 DEFAULT_FIRST_PROMPTS = {
     "single": PROMPT_DIR / "two_round_query_single.txt",
     "multi": PROMPT_DIR / "two_round_query_multi.txt",
@@ -451,7 +450,7 @@ def run(args):
     after_exclusion_metrics = recall_metrics([record["after_exclusion"] for record in results], top_k)
     base.write_json_atomically({
         "schema_version": 1,
-        "artifact_type": TWO_ROUND_ARTIFACT_TYPE,
+        "artifact_type": base.TWO_ROUND_ARTIFACT_TYPE,
         "configuration": {
             **retrieval_settings,
             "first_round_top_k": first_top_k,
