@@ -7,6 +7,9 @@
 【原始对话】
 {dialogue}
 
+【第一阶段已生成的 query】
+{first_round_queries}
+
 【首轮候选案例】
 {candidates}
 

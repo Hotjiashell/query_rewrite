@@ -32,7 +32,7 @@ DEFAULT_SECOND_PROMPTS = {
     "multi": PROMPT_DIR / "two_round_selection_multi.txt",
 }
 CASE_FIELDS = ("rank", "case_id", "case_title", "score")
-PROMPT_MARKERS = re.compile(r"\{dialogue\}|\{candidates\}")
+PROMPT_MARKERS = re.compile(r"\{(?:dialogue|candidates|first_round_queries)\}")
 METADATA_FIELDS = ("sample_index", "call_sno", "expected_case_id", "chat_content")
 
 
@@ -171,8 +171,12 @@ def select_and_rewrite(first, *, llm, client, template, mode):
     if not record["chat_content"]:
         record["query_error"] = "missing chat_content; provide the original dataset with --input"
         return record
+    first_queries = first.get("queries") or [first.get("query")]
     fields = {
         "{dialogue}": record["chat_content"],
+        "{first_round_queries}": "\n".join(
+            query for query in first_queries if isinstance(query, str) and query.strip()
+        ),
         "{candidates}": "\n".join(
             f'{case["number"]}. {" ".join(case["case_title"].split())}'
             for case in record["candidate_cases"]
@@ -303,7 +307,7 @@ def parse_args(argv=None):
     parser.add_argument("--first-prompt-file", type=Path,
                         help="Complete template containing {dialogue}; defaults to a file for --first-mode")
     parser.add_argument("--second-prompt-file", type=Path,
-                        help="Complete template containing {dialogue} and {candidates}; defaults to a file for --second-mode")
+                        help="Template with {dialogue}, {candidates}, and optional {first_round_queries}")
     parser.add_argument("--concurrency", type=int, help="Concurrent samples in each stage")
     parser.add_argument("--retrieval-url")
     parser.add_argument("--timeout", type=float)
