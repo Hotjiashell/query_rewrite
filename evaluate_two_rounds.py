@@ -278,6 +278,13 @@ def run_batch(stage, worker, records, concurrency):
         for result in pool.map(worker, records):
             results.append(result)
             successful += result.get("status", result.get("query_status")) == "success"
+            if stage == "round2_selection" and result["query_error"]:
+                print(
+                    f"\n[{stage}] sample_index={result['sample_index']} "
+                    f"call_sno={result['call_sno']!r}: {result['query_error']}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             base._print_progress(stage, len(results), len(records), successful, len(results) - successful)
     return results
 
