@@ -186,17 +186,23 @@ def select_and_rewrite(first, *, llm, client, template, mode):
     record["model_prompt"] = prompt
     try:
         response = _call_model(client, llm.model_name, prompt, llm.temperature, llm.model_type)
-        record["model_response"] = response
-        numbers, queries = parse_second_response(response, len(record["candidate_cases"]), mode)
-        record.update(
-            selected_numbers=numbers,
-            selected_cases=[record["candidate_cases"][number - 1] for number in numbers],
-            query=queries[0],
-            queries=queries,
-            query_status="success",
-        )
     except Exception as exc:
         record["query_error"] = f"{type(exc).__name__}: {exc}"
+        return record
+    record["model_response"] = response
+    try:
+        numbers, queries = parse_second_response(response, len(record["candidate_cases"]), mode)
+    except Exception as exc:
+        record["query_error"] = f"{type(exc).__name__}: {exc}"
+        record["query_error_stage"] = "parse"
+        return record
+    record.update(
+        selected_numbers=numbers,
+        selected_cases=[record["candidate_cases"][number - 1] for number in numbers],
+        query=queries[0],
+        queries=queries,
+        query_status="success",
+    )
     return record
 
 
@@ -279,9 +285,12 @@ def run_batch(stage, worker, records, concurrency):
             results.append(result)
             successful += result.get("status", result.get("query_status")) == "success"
             if stage == "round2_selection" and result["query_error"]:
+                error = result["query_error"]
+                if result.get("query_error_stage") == "parse":
+                    error += f"\n[{stage}] model_response={result['model_response']!r}"
                 print(
                     f"\n[{stage}] sample_index={result['sample_index']} "
-                    f"call_sno={result['call_sno']!r}: {result['query_error']}",
+                    f"call_sno={result['call_sno']!r}: {error}",
                     file=sys.stderr,
                     flush=True,
                 )
