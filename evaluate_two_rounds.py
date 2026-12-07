@@ -139,8 +139,15 @@ def numbered_candidates(record):
 def parse_second_response(response, candidate_count, mode):
     if not isinstance(response, str):
         raise ValueError("second-round model returned no text")
-    fenced = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", response, re.IGNORECASE | re.DOTALL)
-    payload = json.loads(fenced.group(1) if fenced else response)
+    try:
+        payload = json.loads(response)
+    except json.JSONDecodeError:
+        fenced = re.search(r"```json\b\s*(.*?)```", response, re.IGNORECASE | re.DOTALL)
+        if fenced is None:
+            fenced = re.fullmatch(r"\s*```\s*(.*?)```\s*", response, re.DOTALL)
+        if fenced is None:
+            raise
+        payload = json.loads(fenced.group(1))
     numbers = payload.get("selected_numbers") if isinstance(payload, dict) else None
     if not isinstance(numbers, list) or any(
         type(number) is not int or not 1 <= number <= candidate_count for number in numbers
