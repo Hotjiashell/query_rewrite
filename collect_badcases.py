@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from evaluate import QUERY_ARTIFACT_TYPE, RETRIEVAL_ARTIFACT_TYPE, write_json_atomically, calculate_annotated_metrics
+from evaluate_two_rounds import TWO_ROUND_ARTIFACT_TYPE
 
 
 DEFAULT_CUTOFF = 10
@@ -44,8 +45,17 @@ def _load_result_artifact(path: str | Path) -> Mapping[str, Any]:
 
     if not isinstance(payload, Mapping):
         raise ValueError(f"result file root must be a JSON object: {source}")
-    if payload.get("artifact_type") != RETRIEVAL_ARTIFACT_TYPE:
-        raise ValueError(f"input is not a '{RETRIEVAL_ARTIFACT_TYPE}' artifact: {source}")
+    if payload.get("artifact_type") not in (RETRIEVAL_ARTIFACT_TYPE, TWO_ROUND_ARTIFACT_TYPE):
+        config = payload.get("configuration")
+        if (
+            payload.get("artifact_type") is not None
+            or not isinstance(config, Mapping)
+            or "second_round_retrieval" not in config
+            or "before_exclusion_metrics" not in payload
+            or "after_exclusion_metrics" not in payload
+        ):
+            raise ValueError(f"input is not a retrieval evaluation artifact: {source}")
+        payload = {**payload, "artifact_type": TWO_ROUND_ARTIFACT_TYPE, "legacy_exclusion_order": True}
     if not isinstance(payload.get("records"), list):
         raise ValueError(f"result artifact 'records' must be an array: {source}")
     return payload
@@ -152,6 +162,7 @@ def _normalise_trace(raw_trace: Any) -> list[dict[str, Any]]:
                 "case_id": str(case_id),
                 "case_title": str(item.get("case_title") or ""),
                 "score": score,
+                **({"source": item["source"]} if isinstance(item.get("source"), str) else {}),
             }
         )
     return sorted(trace, key=lambda entry: entry["rank"])
@@ -176,12 +187,28 @@ def collect_badcases(
     cutoff: int = DEFAULT_CUTOFF,
     retrievable_only: bool = False,
     dataset_path: str | Path | None = None,
+    after_exclusion: bool = False,
 ) -> dict[str, Any]:
     """Build a report of every top-``cutoff`` miss, with ground-truth titles filled in."""
 
     if cutoff < 1:
         raise ValueError("cutoff must be greater than zero")
     result_payload = _load_result_artifact(results_path)
+    two_rounds = result_payload["artifact_type"] == TWO_ROUND_ARTIFACT_TYPE
+    if after_exclusion and not two_rounds:
+        raise ValueError("--after-exclusion requires a two-round final result")
+    records = result_payload["records"]
+    if two_rounds:
+        legacy = result_payload.get("legacy_exclusion_order", False)
+        if after_exclusion != legacy:
+            variant = "after_exclusion" if after_exclusion else "before_exclusion"
+            selected_records = []
+            for position, record in enumerate(records):
+                view = record.get(variant) if isinstance(record, Mapping) else None
+                if not isinstance(view, Mapping):
+                    raise ValueError(f"record {position} in {results_path} has no {variant} result")
+                selected_records.append({**record, **view})
+            records = selected_records
     case_summary = load_case_summary(case_summary_path)
     query_records = _load_query_records(result_payload, results_path)
 
@@ -194,11 +221,11 @@ def collect_badcases(
             samples = json.loads(Path(dataset_path).read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise ValueError(f"could not load annotated dataset: {exc}") from exc
-        metrics = calculate_annotated_metrics(result_payload["records"], samples)
+        metrics = calculate_annotated_metrics(records, samples)
         excluded = metrics["coverage"]["excluded_can_retrieve_false"]
 
     badcases: list[dict[str, Any]] = []
-    for position, record in enumerate(result_payload["records"]):
+    for position, record in enumerate(records):
         if not isinstance(record, Mapping):
             raise ValueError(f"record {position} in {results_path} must be a JSON object")
         if samples is not None and not samples[record["sample_index"]]["can_retrieve"]:
@@ -234,6 +261,13 @@ def collect_badcases(
                 "per_query_traces": [_normalise_trace(trace) for trace in (record.get("per_query_traces") or [])],
                 "gt_case_title": gt_case_title,
                 "gt_case_found": gt_case_found,
+                **({
+                    "first_round_query": record.get("first_round_query"),
+                    "first_round_queries": _normalise_queries(record.get("first_round_queries")),
+                    "first_round_matched_rank": record.get("first_round_matched_rank"),
+                    "selected_numbers": record.get("selected_numbers", []),
+                    "excluded_case_ids": record.get("excluded_case_ids", []),
+                } if two_rounds else {}),
             }
         )
 
@@ -268,12 +302,13 @@ def collect_badcases(
             "dataset_path": str(dataset_path) if dataset_path is not None else None,
             "case_summary_path": str(case_summary_path),
             "cutoff": cutoff,
+            **({"after_exclusion": after_exclusion} if two_rounds else {}),
         },
         "summary": {
             "cutoff": cutoff,
-            "total_records": len(result_payload["records"]),
+            "total_records": len(records),
             "excluded_can_retrieve_false": excluded,
-            "selected_records": len(result_payload["records"]) - excluded,
+            "selected_records": len(records) - excluded,
             "badcase_count": len(badcases),
             "unresolved_gt_case_count": sum(not item["gt_case_found"] for item in badcases),
         },
@@ -286,7 +321,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Collect samples that missed within top-K, with ground-truth case titles filled in."
     )
-    parser.add_argument("results", help="retrieval_evaluation JSON produced by evaluate.py")
+    parser.add_argument("results", help="Retrieval evaluation JSON or two-round final_results.json")
     parser.add_argument("case_summary", help="Case summary JSON mapping case_id -> {case_name, text}")
     parser.add_argument(
         "--cutoff",
@@ -296,6 +331,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--retrievable-only", action="store_true", help="Only collect samples annotated can_retrieve=true; requires --dataset")
     parser.add_argument("--dataset", help="Annotated dataset used by evaluate_annotated.py")
+    parser.add_argument("--after-exclusion", action="store_true",
+                        help="Collect misses from the after-exclusion ranking in a two-round result")
     parser.add_argument("--output", required=True, help="Output JSON report path")
     return parser
 
@@ -304,7 +341,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         report = collect_badcases(args.results, args.case_summary, cutoff=args.cutoff,
-                                  retrievable_only=args.retrievable_only, dataset_path=args.dataset)
+                                  retrievable_only=args.retrievable_only, dataset_path=args.dataset,
+                                  after_exclusion=args.after_exclusion)
         write_json_atomically(report, args.output)
         summary = report["summary"]
         print(

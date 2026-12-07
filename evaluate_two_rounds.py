@@ -23,6 +23,7 @@ from model_request import MODEL_TYPES
 
 
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
+TWO_ROUND_ARTIFACT_TYPE = "two_round_retrieval_evaluation"
 DEFAULT_FIRST_PROMPTS = {
     "single": PROMPT_DIR / "two_round_query_single.txt",
     "multi": PROMPT_DIR / "two_round_query_multi.txt",
@@ -240,10 +241,11 @@ def second_retrieval(record, *, retriever, fusion_method, top_k):
     ]
     successful = bool(selected or traces)
     error = record["query_error"] or (details["retrieval_error"] if not traces else None)
-    trace = fuse_final_cases(selected, traces, set(excluded_case_ids), fusion_method, top_k)
-    before_exclusion = ranked_record(
+    trace = fuse_final_cases(selected, traces, set(), fusion_method, top_k)
+    after_exclusion = ranked_record(
         {"expected_case_id": record["expected_case_id"]},
-        fuse_final_cases(selected, traces, set(), fusion_method, top_k) if excluded_case_ids else trace,
+        fuse_final_cases(selected, traces, set(excluded_case_ids), fusion_method, top_k)
+        if excluded_case_ids else trace,
         successful,
         error,
     )
@@ -253,7 +255,7 @@ def second_retrieval(record, *, retriever, fusion_method, top_k):
                                            "query_error", "selected_numbers", "selected_cases")},
             **details,
             "excluded_case_ids": excluded_case_ids,
-            "before_exclusion": before_exclusion,
+            "after_exclusion": after_exclusion,
         },
         trace,
         successful,
@@ -441,13 +443,15 @@ def run(args):
         "configuration": retrieval_settings,
         "records": [
             {key: value for key, value in record.items()
-             if key not in ("retrieval_trace", "matched_rank", "gt_case_title", "before_exclusion")}
+             if key not in ("retrieval_trace", "matched_rank", "gt_case_title", "after_exclusion")}
             for record in results
         ],
     }, paths["round2_retrieval"])
-    metrics = recall_metrics(results, top_k)
-    before_exclusion_metrics = recall_metrics([record["before_exclusion"] for record in results], top_k)
+    final_metrics = recall_metrics(results, top_k)
+    after_exclusion_metrics = recall_metrics([record["after_exclusion"] for record in results], top_k)
     base.write_json_atomically({
+        "schema_version": 1,
+        "artifact_type": TWO_ROUND_ARTIFACT_TYPE,
         "configuration": {
             **retrieval_settings,
             "first_round_top_k": first_top_k,
@@ -456,16 +460,25 @@ def run(args):
             "second_round_retrieval": str(paths["round2_retrieval"]),
         },
         "first_round_metrics": first["metrics"],
-        "before_exclusion_metrics": before_exclusion_metrics,
-        "after_exclusion_metrics": metrics,
-        "final_metrics": metrics,
+        "before_exclusion_metrics": final_metrics,
+        "after_exclusion_metrics": after_exclusion_metrics,
+        "final_metrics": final_metrics,
         "records": [
-            {key: value for key, value in record.items() if key not in ("per_query_results", "per_query_traces")}
-            for record in results
+            {
+                **{key: value for key, value in record.items() if key != "per_query_results"},
+                "per_query_traces": [
+                    [{key: case[key] for key in CASE_FIELDS} for case in trace]
+                    for trace in record["per_query_traces"]
+                ],
+                "first_round_query": first_record.get("query"),
+                "first_round_queries": first_record.get("queries"),
+                "first_round_matched_rank": first_record.get("matched_rank"),
+            }
+            for first_record, record in zip(first["records"], results, strict=True)
         ],
     }, paths["final_results"])
-    print("Before exclusion recall", json.dumps(before_exclusion_metrics), flush=True)
-    print("After exclusion recall (final)", json.dumps(metrics), flush=True)
+    print("Final recall (before exclusion)", json.dumps(final_metrics), flush=True)
+    print("After exclusion recall", json.dumps(after_exclusion_metrics), flush=True)
 
 
 def main(argv=None):
