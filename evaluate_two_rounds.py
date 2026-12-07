@@ -22,7 +22,15 @@ from gen_query import (
 from model_request import MODEL_TYPES
 
 
-DEFAULT_SECOND_PROMPT = Path(__file__).resolve().parent / "prompts" / "two_round_selection.txt"
+PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
+DEFAULT_FIRST_PROMPTS = {
+    "single": PROMPT_DIR / "two_round_query_single.txt",
+    "multi": PROMPT_DIR / "two_round_query_multi.txt",
+}
+DEFAULT_SECOND_PROMPTS = {
+    "single": PROMPT_DIR / "two_round_selection.txt",
+    "multi": PROMPT_DIR / "two_round_selection_multi.txt",
+}
 CASE_FIELDS = ("rank", "case_id", "case_title", "score")
 PROMPT_MARKERS = re.compile(r"\{dialogue\}|\{candidates\}")
 METADATA_FIELDS = ("sample_index", "call_sno", "expected_case_id", "chat_content")
@@ -168,9 +176,6 @@ def select_and_rewrite(first, *, llm, client, template, mode):
         "{candidates}": json.dumps(record["candidate_cases"], ensure_ascii=False, indent=2),
     }
     prompt = PROMPT_MARKERS.sub(lambda match: fields[match.group()], template)
-    query_example = "检索词" if mode == "single" else ["检索词一", "检索词二"]
-    output_example = json.dumps({"selected_numbers": [], "query": query_example}, ensure_ascii=False)
-    prompt += f"\n\n仅输出一个 JSON 对象，字段顺序和类型如下。\n{output_example}"
     record["model_prompt"] = prompt
     try:
         response = _call_model(client, llm.model_name, prompt, llm.temperature, llm.model_type)
@@ -292,9 +297,10 @@ def parse_args(argv=None):
     parser.add_argument("--first-only", action="store_true", help="Save only the first-round artifacts and recall")
     parser.add_argument("--first-mode", choices=("single", "multi"), default="single")
     parser.add_argument("--second-mode", choices=("single", "multi"), default="single")
-    parser.add_argument("--first-prompt-file", help="Template containing {dialogue}")
-    parser.add_argument("--second-prompt-file", type=Path, default=DEFAULT_SECOND_PROMPT,
-                        help="Template containing {dialogue} and {candidates}")
+    parser.add_argument("--first-prompt-file", type=Path,
+                        help="Complete template containing {dialogue}; defaults to a file for --first-mode")
+    parser.add_argument("--second-prompt-file", type=Path,
+                        help="Complete template containing {dialogue} and {candidates}; defaults to a file for --second-mode")
     parser.add_argument("--concurrency", type=int, help="Concurrent samples in each stage")
     parser.add_argument("--retrieval-url")
     parser.add_argument("--timeout", type=float)
@@ -331,7 +337,9 @@ def run(args):
         for name in ("round1_queries", "round1_retrieval", "round2_selection", "round2_retrieval", "final_results")
     }
     input_path = args.input if args.first_result else configured(args.input, generation.get("input_path"))
-    source_paths = [args.config, input_path, args.first_result, args.first_prompt_file, args.second_prompt_file]
+    first_prompt_file = args.first_prompt_file or DEFAULT_FIRST_PROMPTS[args.first_mode]
+    second_prompt_file = args.second_prompt_file or DEFAULT_SECOND_PROMPTS[args.second_mode]
+    source_paths = [args.config, input_path, args.first_result, first_prompt_file, second_prompt_file]
     reuse_in_place = bool(
         args.first_result and Path(args.first_result).resolve() == paths["round1_retrieval"].resolve()
     )
@@ -348,7 +356,7 @@ def run(args):
     if not args.first_result or not args.first_only:
         llm = base._resolve_llm_config(args, config)
     if not args.first_only:
-        template = load_prompt_template(str(args.second_prompt_file))
+        template = load_prompt_template(str(second_prompt_file))
         if "{candidates}" not in template:
             raise ValueError("second-round prompt must contain {candidates}")
 
@@ -356,18 +364,15 @@ def run(args):
         first = load_first_result(args.first_result, input_path)
         first["reused_from"] = args.first_result
     else:
-        method = {
-            ("single", False): "baseline", ("single", True): "custom",
-            ("multi", False): "multi_query", ("multi", True): "custom_multi",
-        }[(args.first_mode, bool(args.first_prompt_file))]
-        generator = create_query_generator(llm, method, prompt_file=args.first_prompt_file)
+        method = "custom_multi" if args.first_mode == "multi" else "custom"
+        generator = create_query_generator(llm, method, prompt_file=str(first_prompt_file))
         queries = base.QueryGenerationRunner(generator).generate(
             base.load_dialogue_samples(base._string_setting("input", input_path)),
             concurrency=concurrency, progress=True,
         )
         query_artifact = base.build_query_artifact(
             queries, input_path=input_path, model_name=llm.model_name, model_type=llm.model_type,
-            concurrency=concurrency, method=method, prompt_file=args.first_prompt_file,
+            concurrency=concurrency, method=method, prompt_file=str(first_prompt_file),
         )
         base.write_json_atomically(query_artifact, paths["round1_queries"])
         worker = partial(first_retrieval, retriever=retriever, fusion_method=fusion_method, top_k=top_k)
@@ -390,7 +395,7 @@ def run(args):
     base.write_json_atomically({
         "configuration": {
             "source_result": str(paths["round1_retrieval"]), "mode": args.second_mode,
-            "prompt_file": str(args.second_prompt_file), "model_name": llm.model_name,
+            "prompt_file": str(second_prompt_file), "model_name": llm.model_name,
             "model_type": llm.model_type, "temperature": llm.temperature, "concurrency": concurrency,
         },
         "records": selections,
