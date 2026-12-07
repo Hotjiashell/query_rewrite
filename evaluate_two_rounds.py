@@ -173,7 +173,10 @@ def select_and_rewrite(first, *, llm, client, template, mode):
         return record
     fields = {
         "{dialogue}": record["chat_content"],
-        "{candidates}": json.dumps(record["candidate_cases"], ensure_ascii=False, indent=2),
+        "{candidates}": "\n".join(
+            f'{case["number"]}. {" ".join(case["case_title"].split())}'
+            for case in record["candidate_cases"]
+        ),
     }
     prompt = PROMPT_MARKERS.sub(lambda match: fields[match.group()], template)
     record["model_prompt"] = prompt
