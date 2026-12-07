@@ -331,7 +331,7 @@ def parse_args(argv=None):
                         help="Complete template containing {dialogue}; defaults to a file for --first-mode")
     parser.add_argument("--second-prompt-file", type=Path,
                         help="Template with {dialogue}, {candidates}, and optional {first_round_queries}")
-    parser.add_argument("--concurrency", type=int, help="Concurrent samples in each stage")
+    parser.add_argument("--concurrency", type=int, help="Override both query generation and retrieval concurrency")
     parser.add_argument("--retrieval-url")
     parser.add_argument("--timeout", type=float)
     parser.add_argument("--fusion-method", choices=base.FUSION_METHODS)
@@ -349,7 +349,12 @@ def run(args):
     retrieval = base._config_section(config, "retrieval")
     generation = base._config_section(config, "query_generation")
     configured = base._first_defined
-    concurrency = base._integer_setting("concurrency", configured(args.concurrency, retrieval.get("concurrency"), 1))
+    query_concurrency = base._integer_setting(
+        "query_generation.concurrency", configured(args.concurrency, generation.get("concurrency"), 1)
+    )
+    retrieval_concurrency = base._integer_setting(
+        "retrieval.concurrency", configured(args.concurrency, retrieval.get("concurrency"), 1)
+    )
     top_k = base._integer_setting("top_k", configured(args.top_k, retrieval.get("top_k"), base.DEFAULT_TOP_K))
     fusion_method = base._fusion_method_setting(
         "fusion_method",
@@ -359,7 +364,7 @@ def run(args):
     timeout = base._positive_number_setting("timeout", configured(args.timeout, retrieval.get("timeout"), 30.0))
     retriever = base.SearchRetriever(url, timeout)
     retrieval_settings = {
-        "retrieval_url": url, "timeout": timeout, "concurrency": concurrency,
+        "retrieval_url": url, "timeout": timeout, "concurrency": retrieval_concurrency,
         "fusion_method": fusion_method, "top_k": top_k,
     }
     paths = {
@@ -398,15 +403,15 @@ def run(args):
         generator = create_query_generator(llm, method, prompt_file=str(first_prompt_file))
         queries = base.QueryGenerationRunner(generator).generate(
             base.load_dialogue_samples(base._string_setting("input", input_path)),
-            concurrency=concurrency, progress=True,
+            concurrency=query_concurrency, progress=True,
         )
         query_artifact = base.build_query_artifact(
             queries, input_path=input_path, model_name=llm.model_name, model_type=llm.model_type,
-            concurrency=concurrency, method=method, prompt_file=str(first_prompt_file),
+            concurrency=query_concurrency, method=method, prompt_file=str(first_prompt_file),
         )
         base.write_json_atomically(query_artifact, paths["round1_queries"])
         worker = partial(first_retrieval, retriever=retriever, fusion_method=fusion_method, top_k=top_k)
-        first_records = run_batch("round1_retrieval", worker, queries, concurrency)
+        first_records = run_batch("round1_retrieval", worker, queries, retrieval_concurrency)
         first = base.build_retrieval_artifact(
             first_records, input_path=paths["round1_queries"], **retrieval_settings
         )
@@ -421,17 +426,17 @@ def run(args):
 
     client = build_openai_client(llm)
     worker = partial(select_and_rewrite, llm=llm, client=client, template=template, mode=args.second_mode)
-    selections = run_batch("round2_selection", worker, first["records"], concurrency)
+    selections = run_batch("round2_selection", worker, first["records"], query_concurrency)
     base.write_json_atomically({
         "configuration": {
             "source_result": str(paths["round1_retrieval"]), "mode": args.second_mode,
             "prompt_file": str(second_prompt_file), "model_name": llm.model_name,
-            "model_type": llm.model_type, "temperature": llm.temperature, "concurrency": concurrency,
+            "model_type": llm.model_type, "temperature": llm.temperature, "concurrency": query_concurrency,
         },
         "records": selections,
     }, paths["round2_selection"])
     worker = partial(second_retrieval, retriever=retriever, fusion_method=fusion_method, top_k=top_k)
-    results = run_batch("round2_retrieval", worker, selections, concurrency)
+    results = run_batch("round2_retrieval", worker, selections, retrieval_concurrency)
     base.write_json_atomically({
         "configuration": retrieval_settings,
         "records": [
