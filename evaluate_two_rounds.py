@@ -188,13 +188,11 @@ def select_and_rewrite(first, *, llm, client, template, mode):
     return record
 
 
-def second_retrieval(record, *, retriever, fusion_method, top_k):
-    details = retrieval_details(record["queries"], retriever)
-    selected = record["selected_cases"][:top_k]
-    used = {case["case_id"] for case in selected}
+def fuse_final_cases(selected, traces, excluded_ids, fusion_method, top_k):
+    blocked_ids = {case["case_id"] for case in selected} | excluded_ids
     traces = [
-        [case for case in trace if case["case_id"] not in used]
-        for trace in details["per_query_traces"]
+        [case for case in trace if case["case_id"] not in blocked_ids]
+        for trace in traces
     ]
     selected_trace = [
         {**case, "source": "round1_selected"}
@@ -203,15 +201,38 @@ def second_retrieval(record, *, retriever, fusion_method, top_k):
     remaining = top_k - len(selected_trace)
     new_trace = fuse_results(traces, fusion_method, remaining) if remaining else []
     trace = selected_trace + [{**case, "source": "round2_retrieval"} for case in new_trace]
+    return [{**case, "rank": rank} for rank, case in enumerate(trace, 1)]
+
+
+def second_retrieval(record, *, retriever, fusion_method, top_k):
+    details = retrieval_details(record["queries"], retriever)
+    traces = details["per_query_traces"]
+    selected = record["selected_cases"][:top_k]
+    selected_numbers = set(record["selected_numbers"])
+    excluded_case_ids = [
+        case["case_id"] for case in record["candidate_cases"]
+        if record["query_status"] == "success" and case["number"] not in selected_numbers
+    ]
+    successful = bool(selected or traces)
+    error = record["query_error"] or (details["retrieval_error"] if not traces else None)
+    trace = fuse_final_cases(selected, traces, set(excluded_case_ids), fusion_method, top_k)
+    before_exclusion = ranked_record(
+        {"expected_case_id": record["expected_case_id"]},
+        fuse_final_cases(selected, traces, set(), fusion_method, top_k) if excluded_case_ids else trace,
+        successful,
+        error,
+    )
     return ranked_record(
         {
             **{key: record[key] for key in (*METADATA_FIELDS, "query", "queries", "query_status",
                                            "query_error", "selected_numbers", "selected_cases")},
             **details,
+            "excluded_case_ids": excluded_case_ids,
+            "before_exclusion": before_exclusion,
         },
-        [{**case, "rank": rank} for rank, case in enumerate(trace, 1)],
-        bool(selected_trace or traces),
-        record["query_error"] or (details["retrieval_error"] if not traces else None),
+        trace,
+        successful,
+        error,
     )
 
 
@@ -379,11 +400,13 @@ def run(args):
     base.write_json_atomically({
         "configuration": retrieval_settings,
         "records": [
-            {key: value for key, value in record.items() if key not in ("retrieval_trace", "matched_rank", "gt_case_title")}
+            {key: value for key, value in record.items()
+             if key not in ("retrieval_trace", "matched_rank", "gt_case_title", "before_exclusion")}
             for record in results
         ],
     }, paths["round2_retrieval"])
     metrics = recall_metrics(results, top_k)
+    before_exclusion_metrics = recall_metrics([record["before_exclusion"] for record in results], top_k)
     base.write_json_atomically({
         "configuration": {
             **retrieval_settings,
@@ -393,13 +416,16 @@ def run(args):
             "second_round_retrieval": str(paths["round2_retrieval"]),
         },
         "first_round_metrics": first["metrics"],
+        "before_exclusion_metrics": before_exclusion_metrics,
+        "after_exclusion_metrics": metrics,
         "final_metrics": metrics,
         "records": [
             {key: value for key, value in record.items() if key not in ("per_query_results", "per_query_traces")}
             for record in results
         ],
     }, paths["final_results"])
-    print("Final recall", json.dumps(metrics), flush=True)
+    print("Before exclusion recall", json.dumps(before_exclusion_metrics), flush=True)
+    print("After exclusion recall (final)", json.dumps(metrics), flush=True)
 
 
 def main(argv=None):
