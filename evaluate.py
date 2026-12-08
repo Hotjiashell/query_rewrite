@@ -744,6 +744,46 @@ def calculate_metrics(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return metrics
 
 
+def summarize_latency(
+    records: Sequence[Mapping[str, Any]], *fields: str
+) -> dict[str, dict[str, int | float]]:
+    summary: dict[str, dict[str, int | float]] = {}
+    for field in fields:
+        durations = [record[field] for record in records if type(record.get(field)) in (int, float)]
+        total = sum(durations)
+        summary[field] = {
+            "completed_samples": len(durations),
+            "total_seconds": total,
+            "average_seconds": total / len(durations) if durations else 0.0,
+        }
+    return summary
+
+
+def _generate_with_latency(
+    runner: QueryGenerationRunner, sample: DialogueSample
+) -> tuple[GeneratedQueryRecord, float | None]:
+    started = time.perf_counter()
+    record = runner.generate_sample(sample)
+    elapsed = time.perf_counter() - started
+    return record, None if sample.input_error else elapsed
+
+
+def _retrieve_with_latency(
+    evaluator: RetrievalEvaluator, query: GeneratedQueryRecord
+) -> dict[str, Any]:
+    started = time.perf_counter()
+    record = evaluator.evaluate_query(query)
+    elapsed = time.perf_counter() - started
+    record["retrieval_only_time_sec"] = None if record["retrieval_status"] == "skipped" else elapsed
+    return record
+
+
+def _attach_query_latency(artifact: dict[str, Any], durations: Sequence[float | None]) -> None:
+    for record, duration in zip(artifact["records"], durations, strict=True):
+        record["query_generation_time_sec"] = duration
+    artifact["latency"] = summarize_latency(artifact["records"], "query_generation_time_sec")
+
+
 def calculate_annotated_metrics(
     records: Sequence[Mapping[str, Any]], samples: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
@@ -867,6 +907,11 @@ def build_retrieval_artifact(
         "metrics": calculate_metrics(records),
         "records": list(records),
     }
+    artifact["union_top_k"] = calculate_union_metrics(records, top_k)
+    return artifact
+
+
+def calculate_union_metrics(records: Sequence[Mapping[str, Any]], top_k: int) -> dict[str, Any]:
     union_records = [{**record, "matched_rank": record.get("union_matched_rank")}
                      for record in records]
     union_metrics = calculate_metrics(union_records)
@@ -876,8 +921,7 @@ def build_retrieval_artifact(
                and 1 <= record["union_matched_rank"] <= top_k for record in records)
     union_metrics[f"hits_at_{top_k}"] = hits
     union_metrics[f"recall_at_{top_k}"] = hits / len(records) if records else 0.0
-    artifact["union_top_k"] = union_metrics
-    return artifact
+    return union_metrics
 
 
 def write_json_atomically(payload: Mapping[str, Any], output_path: str | Path) -> None:
@@ -1055,6 +1099,17 @@ def resolve_retrieval_config(args: argparse.Namespace) -> RetrievalConfig:
     )
 
 
+def add_test_num_argument(parser: argparse.ArgumentParser) -> None:
+    def sample_count(value: str) -> int:
+        count = int(value)
+        if count < 0:
+            raise argparse.ArgumentTypeError("must be zero or a positive integer")
+        return count
+
+    parser.add_argument("--test-num", type=sample_count, default=0, metavar="N",
+                        help="Evaluate the first N samples in input order (0 means all)")
+
+
 def parse_args(
     argv: Sequence[str] | None = None,
     *,
@@ -1073,6 +1128,9 @@ def parse_args(
     )
     parser.add_argument("--internal-time", type=float, help="Wait this many seconds between retrieval-error retries until none remain (retrieve/all)")
     parser.add_argument("--concurrency", type=int, help="Override the current stage concurrency")
+    parser.add_argument("--latency", action="store_true",
+                        help="Measure per-sample latency with serial samples and parallel queries within a sample")
+    add_test_num_argument(parser)
     parser.add_argument("--query-input", help="Override query_generation.input_path in all mode")
     parser.add_argument("--query-output", help="Override query_generation.output_path in all mode")
     parser.add_argument(
@@ -1120,6 +1178,10 @@ def parse_args(
     args = parser.parse_args(argv)
     if forced_stage is not None:
         args.stage = forced_stage
+    if args.latency and args.stage == "metrics":
+        parser.error("--latency requires generate, retrieve, or all")
+    if args.test_num and args.stage == "metrics":
+        parser.error("--test-num requires generate, retrieve, or all")
     if args.retry_errors and args.stage != "retrieve":
         parser.error("--retry-errors is only supported in retrieve mode")
     if args.internal_time is not None:
@@ -1133,12 +1195,20 @@ def parse_args(
 def _run_generate(args: argparse.Namespace) -> int:
     config = resolve_query_generation_config(args)
     config.llm.validate()
-    generator = create_query_generator(config.llm, config.method, prompt_file=config.prompt_file)
-    records = QueryGenerationRunner(generator).generate(
-        load_dialogue_samples(config.input_path),
-        concurrency=config.concurrency,
-        progress=True,
-    )
+    runner = QueryGenerationRunner(create_query_generator(config.llm, config.method, prompt_file=config.prompt_file))
+    samples = load_dialogue_samples(config.input_path)[:args.test_num or None]
+    if args.latency:
+        config = replace(config, concurrency=1)
+        records, durations = [], []
+        successful = 0
+        for sample in samples:
+            record, elapsed = _generate_with_latency(runner, sample)
+            records.append(record)
+            durations.append(elapsed)
+            successful += record.status == "success"
+            _print_progress("generate", len(records), len(samples), successful, len(records) - successful)
+    else:
+        records = runner.generate(samples, concurrency=config.concurrency, progress=True)
     artifact = build_query_artifact(
         records,
         input_path=config.input_path,
@@ -1148,6 +1218,8 @@ def _run_generate(args: argparse.Namespace) -> int:
         method=config.method,
         prompt_file=config.prompt_file,
     )
+    if args.latency:
+        _attach_query_latency(artifact, durations)
     write_json_atomically(artifact, config.output_path)
     summary = artifact["summary"]
     print(
@@ -1161,7 +1233,10 @@ def _run_generate(args: argparse.Namespace) -> int:
 
 def _run_retrieve(args: argparse.Namespace) -> int:
     config = resolve_retrieval_config(args)
+    if args.latency:
+        config = replace(config, concurrency=1)
     queries = load_generated_query_records(config.input_path)
+    source_limit = 0
     previous_records = None
     if getattr(args, "retry_errors", None):
         previous = _load_json(args.retry_errors, "previous retrieval result")
@@ -1170,6 +1245,11 @@ def _run_retrieve(args: argparse.Namespace) -> int:
         previous_records = previous.get("records")
         if not isinstance(previous_records, list) or any(not isinstance(r, Mapping) for r in previous_records):
             raise ValueError("previous retrieval records must be an array of objects")
+        previous_config = previous.get("configuration")
+        previous_limit = previous_config.get("test_num") if isinstance(previous_config, Mapping) else None
+        if type(previous_limit) is int and previous_limit > 0:
+            source_limit = previous_limit
+            queries = queries[:source_limit]
         query_by_index = {q.sample_index: q for q in queries}
         indices = [r.get("sample_index") for r in previous_records]
         if len(set(indices)) != len(indices) or len(query_by_index) != len(queries) or set(indices) != set(query_by_index):
@@ -1181,18 +1261,37 @@ def _run_retrieve(args: argparse.Namespace) -> int:
         queries = [query_by_index[r["sample_index"]] for r in previous_records
                    if r.get("retrieval_status") in ("failed", "partial_success")
                    or (r.get("retrieval_error") and r.get("retrieval_status") != "skipped")]
+        queries = queries[:args.test_num or None]
         print(f"Retrying retrieval errors: {len(queries)}/{len(previous_records)} samples")
-    records = RetrievalEvaluator(
+    else:
+        source_limit = args.test_num
+        queries = queries[:source_limit or None]
+    evaluator = RetrievalEvaluator(
         SearchRetriever(config.url, config.timeout),
         fusion_method=config.fusion_method,
         top_k=config.top_k,
-    ).evaluate(
-        queries,
-        concurrency=config.concurrency,
-        progress=True,
     )
+    if args.latency:
+        records = []
+        successful = 0
+        for query in queries:
+            record = _retrieve_with_latency(evaluator, query)
+            records.append(record)
+            successful += record["status"] == "success"
+            _print_progress("retrieve", len(records), len(queries), successful, len(records) - successful)
+    else:
+        records = evaluator.evaluate(queries, concurrency=config.concurrency, progress=True)
     if previous_records is not None:
         replacements = {r["sample_index"]: r for r in records}
+        if args.latency:
+            for previous_record in previous_records:
+                replacement = replacements.get(previous_record["sample_index"])
+                if replacement is None:
+                    continue
+                replacement["retry_retrieval_time_sec"] = replacement.pop("retrieval_only_time_sec")
+                for field in ("query_generation_time_sec", "retrieval_only_time_sec", "time_to_retrieval_sec"):
+                    if field in previous_record:
+                        replacement[field] = previous_record[field]
         records = [replacements.get(r["sample_index"], r) for r in previous_records]
     artifact = build_retrieval_artifact(
         records,
@@ -1203,6 +1302,16 @@ def _run_retrieve(args: argparse.Namespace) -> int:
         fusion_method=config.fusion_method,
         top_k=config.top_k,
     )
+    if source_limit:
+        artifact["configuration"]["test_num"] = source_limit
+    if args.latency:
+        current_field = "retry_retrieval_time_sec" if previous_records is not None else "retrieval_only_time_sec"
+        fields = [current_field]
+        fields.extend(
+            field for field in ("query_generation_time_sec", "retrieval_only_time_sec", "time_to_retrieval_sec")
+            if field != current_field and any(field in record for record in records)
+        )
+        artifact["latency"] = summarize_latency(records, *fields)
     if args.dataset:
         _attach_annotated_metrics(artifact, args.dataset)
     write_json_atomically(artifact, config.output_path)
@@ -1232,15 +1341,49 @@ def _run_all(args: argparse.Namespace) -> int:
     )
     generation_config = resolve_query_generation_config(generation_args)
     generation_config.llm.validate()
-    generated_records = QueryGenerationRunner(
+    runner = QueryGenerationRunner(
         create_query_generator(
             generation_config.llm, generation_config.method, prompt_file=generation_config.prompt_file
         )
-    ).generate(
-        load_dialogue_samples(generation_config.input_path),
-        concurrency=generation_config.concurrency,
-        progress=True,
     )
+    samples = load_dialogue_samples(generation_config.input_path)[:args.test_num or None]
+
+    # In all-in-one mode the freshly generated artifact is the source of truth
+    # for retrieval, even if retrieval.input_path still points to an older file.
+    retrieval_args = argparse.Namespace(**vars(args))
+    retrieval_args.input = generation_config.output_path
+    retrieval_args.output = args.retrieval_output if args.retrieval_output is not None else args.output
+    retrieval_args.concurrency = (
+        args.retrieval_concurrency if args.retrieval_concurrency is not None else args.concurrency
+    )
+    retrieval_config = resolve_retrieval_config(retrieval_args)
+    evaluator = RetrievalEvaluator(
+        SearchRetriever(retrieval_config.url, retrieval_config.timeout),
+        fusion_method=retrieval_config.fusion_method,
+        top_k=retrieval_config.top_k,
+    )
+    if args.latency:
+        generation_config = replace(generation_config, concurrency=1)
+        retrieval_config = replace(retrieval_config, concurrency=1)
+        generated_records, retrieval_records = [], []
+        successful = 0
+        for sample in samples:
+            started = time.perf_counter()
+            query, generation_time = _generate_with_latency(runner, sample)
+            record = _retrieve_with_latency(evaluator, query)
+            elapsed = time.perf_counter() - started
+            record["query_generation_time_sec"] = generation_time
+            record["time_to_retrieval_sec"] = (
+                elapsed if record["retrieval_only_time_sec"] is not None else None
+            )
+            generated_records.append(query)
+            retrieval_records.append(record)
+            successful += record["status"] == "success"
+            _print_progress("all", len(retrieval_records), len(samples), successful,
+                            len(retrieval_records) - successful)
+    else:
+        generated_records = runner.generate(samples, concurrency=generation_config.concurrency, progress=True)
+
     query_artifact = build_query_artifact(
         generated_records,
         input_path=generation_config.input_path,
@@ -1250,29 +1393,15 @@ def _run_all(args: argparse.Namespace) -> int:
         method=generation_config.method,
         prompt_file=generation_config.prompt_file,
     )
+    if args.latency:
+        _attach_query_latency(query_artifact, [record["query_generation_time_sec"] for record in retrieval_records])
     write_json_atomically(query_artifact, generation_config.output_path)
-
-    # In all-in-one mode the freshly generated artifact is the source of truth
-    # for retrieval, even if retrieval.input_path still points to an older file.
-    retrieval_args = argparse.Namespace(**vars(args))
-    retrieval_args.input = args.retrieval_input
-    retrieval_args.output = args.retrieval_output if args.retrieval_output is not None else args.output
-    retrieval_args.concurrency = (
-        args.retrieval_concurrency if args.retrieval_concurrency is not None else args.concurrency
-    )
-    retrieval_config = replace(
-        resolve_retrieval_config(retrieval_args),
-        input_path=generation_config.output_path,
-    )
-    retrieval_records = RetrievalEvaluator(
-        SearchRetriever(retrieval_config.url, retrieval_config.timeout),
-        fusion_method=retrieval_config.fusion_method,
-        top_k=retrieval_config.top_k,
-    ).evaluate(
-        load_generated_query_records(retrieval_config.input_path),
-        concurrency=retrieval_config.concurrency,
-        progress=True,
-    )
+    if not args.latency:
+        retrieval_records = evaluator.evaluate(
+            load_generated_query_records(retrieval_config.input_path),
+            concurrency=retrieval_config.concurrency,
+            progress=True,
+        )
     retrieval_artifact = build_retrieval_artifact(
         retrieval_records,
         input_path=retrieval_config.input_path,
@@ -1282,6 +1411,10 @@ def _run_all(args: argparse.Namespace) -> int:
         fusion_method=retrieval_config.fusion_method,
         top_k=retrieval_config.top_k,
     )
+    if args.latency:
+        retrieval_artifact["latency"] = summarize_latency(
+            retrieval_records, "query_generation_time_sec", "retrieval_only_time_sec", "time_to_retrieval_sec"
+        )
     if args.dataset:
         _attach_annotated_metrics(retrieval_artifact, args.dataset)
     write_json_atomically(retrieval_artifact, retrieval_config.output_path)
@@ -1316,11 +1449,9 @@ def _retry_until_success(args: argparse.Namespace) -> int:
         generation_args.output = args.query_output
         generation_args.concurrency = args.query_concurrency if args.query_concurrency is not None else args.concurrency
         generation = resolve_query_generation_config(generation_args)
-        retry_args.input = args.retrieval_input
+        retry_args.input = generation.output_path
         retry_args.output = args.retrieval_output if args.retrieval_output is not None else args.output
         retry_args.concurrency = args.retrieval_concurrency if args.retrieval_concurrency is not None else args.concurrency
-        config = resolve_retrieval_config(retry_args)
-        retry_args.input = generation.output_path
     config = resolve_retrieval_config(retry_args)
     retry_args.retry_errors = config.output_path
     while True:

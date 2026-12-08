@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from functools import partial
@@ -36,10 +37,9 @@ PROMPT_MARKERS = re.compile(r"\{(?:dialogue|candidates|first_round_queries)\}")
 METADATA_FIELDS = ("sample_index", "call_sno", "expected_case_id", "chat_content")
 
 
-def retrieve_queries(queries, retriever):
+def retrieve_queries(queries, retriever, *, parallel_queries=False):
     """Keep each response trace tied to its query, including failed requests."""
-    results = []
-    for query in dict.fromkeys(queries):
+    def retrieve(query):
         result = {"query": query, "status": "success", "error": None, "cases": []}
         try:
             response = retriever.retrieve(query)
@@ -55,8 +55,13 @@ def retrieve_queries(queries, retriever):
             ]
         except Exception as exc:
             result.update(status="failed", error=f"{type(exc).__name__}: {exc}")
-        results.append(result)
-    return results
+        return result
+
+    unique_queries = list(dict.fromkeys(queries))
+    if parallel_queries and len(unique_queries) > 1:
+        with ThreadPoolExecutor(max_workers=len(unique_queries)) as pool:
+            return list(pool.map(retrieve, unique_queries))
+    return [retrieve(query) for query in unique_queries]
 
 
 def fuse_results(traces, fusion_method, top_k):
@@ -67,8 +72,8 @@ def fuse_results(traces, fusion_method, top_k):
     return [asdict(case) for case in base.FUSION_METHODS[fusion_method](cases, top_k)]
 
 
-def retrieval_details(queries, retriever):
-    results = retrieve_queries(queries, retriever)
+def retrieval_details(queries, retriever, *, parallel_queries=False):
+    results = retrieve_queries(queries, retriever, parallel_queries=parallel_queries)
     traces = [item["cases"] for item in results if item["status"] == "success"]
     errors = [f'{item["query"]!r}: {item["error"]}' for item in results if item["error"]]
     if traces:
@@ -95,12 +100,12 @@ def ranked_record(record, trace, successful, error):
     }
 
 
-def first_retrieval(query, *, retriever, fusion_method, top_k):
+def first_retrieval(query, *, retriever, fusion_method, top_k, parallel_queries=False):
     record = asdict(query)
     record["query_status"] = record.pop("status")
     record["query_error"] = record.pop("error")
     queries = (query.queries or [query.query]) if query.status == "success" else []
-    details = retrieval_details(queries, retriever)
+    details = retrieval_details(queries, retriever, parallel_queries=parallel_queries)
     traces = details["per_query_traces"]
     # Match evaluate.py's standalone ranking, including the raw ranks for a single query.
     trace = fuse_results(traces, fusion_method, top_k) if len(queries) > 1 else next(iter(traces), [])
@@ -229,8 +234,8 @@ def fuse_final_cases(selected, traces, excluded_ids, fusion_method, top_k):
     return [{**case, "rank": rank} for rank, case in enumerate(trace, 1)]
 
 
-def second_retrieval(record, *, retriever, fusion_method, top_k):
-    details = retrieval_details(record["queries"], retriever)
+def second_retrieval(record, *, retriever, fusion_method, top_k, parallel_queries=False):
+    details = retrieval_details(record["queries"], retriever, parallel_queries=parallel_queries)
     traces = details["per_query_traces"]
     selected = record["selected_cases"][:top_k]
     selected_numbers = set(record["selected_numbers"])
@@ -262,13 +267,20 @@ def second_retrieval(record, *, retriever, fusion_method, top_k):
     )
 
 
-def load_first_result(path, input_path):
+def load_first_result(path, input_path, test_num=0):
     artifact = base._load_json(path, "first-round retrieval result")
     if not isinstance(artifact, dict) or artifact.get("artifact_type") != base.RETRIEVAL_ARTIFACT_TYPE:
         raise ValueError("--first-result requires a retrieval_evaluation artifact from evaluate.py or this script")
     records = artifact.get("records")
     if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
         raise ValueError("first-round result must contain a records array of objects")
+    if test_num and test_num < len(records):
+        records = records[:test_num]
+        artifact["records"] = records
+        top_k = artifact.get("configuration", {}).get("top_k", base.DEFAULT_TOP_K)
+        artifact["union_top_k"] = base.calculate_union_metrics(records, top_k)
+        if "latency" in artifact:
+            artifact["latency"] = base.summarize_latency(records, *artifact["latency"])
     if input_path:
         samples = {sample.index: sample for sample in base.load_dialogue_samples(input_path)}
         for record in records:
@@ -292,18 +304,77 @@ def run_batch(stage, worker, records, concurrency):
         for result in pool.map(worker, records):
             results.append(result)
             successful += result.get("status", result.get("query_status")) == "success"
-            if stage == "round2_selection" and result["query_error"]:
-                error = result["query_error"]
-                if result.get("query_error_stage") == "parse":
-                    error += f"\n[{stage}] model_response={result['model_response']!r}"
-                print(
-                    f"\n[{stage}] sample_index={result['sample_index']} "
-                    f"call_sno={result['call_sno']!r}: {error}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+            if stage == "round2_selection":
+                print_selection_error(result)
             base._print_progress(stage, len(results), len(records), successful, len(results) - successful)
     return results
+
+
+def print_selection_error(record):
+    error = record["query_error"]
+    if error:
+        if record.get("query_error_stage") == "parse":
+            error += f"\n[round2_selection] model_response={record['model_response']!r}"
+        print(
+            f"\n[round2_selection] sample_index={record['sample_index']} "
+            f"call_sno={record['call_sno']!r}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+ROUND1_LATENCY_FIELDS = (
+    "round1_query_generation_time_sec", "round1_retrieval_only_time_sec", "time_to_round1_retrieval_sec",
+)
+ROUND2_LATENCY_FIELDS = (
+    "round2_selection_time_sec", "round2_retrieval_only_time_sec", "round2_total_time_sec",
+)
+
+
+def run_with_latency(inputs, *, runner, retrieve_first, select, retrieve_second):
+    queries, first_records, selections, results = [], [], [], []
+    successful = 0
+    for position, item in enumerate(inputs, start=1):
+        started = time.perf_counter()
+        if runner is None:
+            first = item
+        else:
+            query, generation_time = base._generate_with_latency(runner, item)
+            retrieval_started = time.perf_counter()
+            first = retrieve_first(query)
+            finished = time.perf_counter()
+            attempted = first["retrieval_status"] != "skipped"
+            first["round1_query_generation_time_sec"] = generation_time
+            first["round1_retrieval_only_time_sec"] = finished - retrieval_started if attempted else None
+            first["time_to_round1_retrieval_sec"] = finished - started if attempted else None
+            queries.append(query)
+        first_records.append(first)
+
+        record = first
+        if select is not None:
+            selection_started = time.perf_counter()
+            selection = select(first)
+            retrieval_started = time.perf_counter()
+            record = retrieve_second(selection)
+            finished = time.perf_counter()
+            attempted = record["retrieval_status"] != "skipped"
+            selection_time = retrieval_started - selection_started if first.get("chat_content") else None
+            selection["round2_selection_time_sec"] = selection_time
+            record.update(
+                round2_selection_time_sec=selection_time,
+                round2_retrieval_only_time_sec=finished - retrieval_started if attempted else None,
+                round2_total_time_sec=finished - selection_started if selection_time is not None else None,
+            )
+            if runner is not None:
+                record.update({field: first[field] for field in ROUND1_LATENCY_FIELDS})
+                record["time_to_round2_retrieval_sec"] = finished - started if attempted else None
+            selections.append(selection)
+            results.append(record)
+            print_selection_error(selection)
+
+        successful += record["status"] == "success"
+        base._print_progress("latency", position, len(inputs), successful, position - successful)
+    return queries, first_records, selections, results
 
 
 def recall_metrics(records, top_k):
@@ -333,6 +404,9 @@ def parse_args(argv=None):
     parser.add_argument("--second-prompt-file", type=Path,
                         help="Template with {dialogue}, {candidates}, and optional {first_round_queries}")
     parser.add_argument("--concurrency", type=int, help="Override both query generation and retrieval concurrency")
+    parser.add_argument("--latency", action="store_true",
+                        help="Measure per-sample latency with serial samples and parallel queries within each round")
+    base.add_test_num_argument(parser)
     parser.add_argument("--retrieval-url")
     parser.add_argument("--timeout", type=float)
     parser.add_argument("--fusion-method", choices=base.FUSION_METHODS)
@@ -356,6 +430,8 @@ def run(args):
     retrieval_concurrency = base._integer_setting(
         "retrieval.concurrency", configured(args.concurrency, retrieval.get("concurrency"), 1)
     )
+    if args.latency:
+        query_concurrency = retrieval_concurrency = 1
     top_k = base._integer_setting("top_k", configured(args.top_k, retrieval.get("top_k"), base.DEFAULT_TOP_K))
     fusion_method = base._fusion_method_setting(
         "fusion_method",
@@ -379,6 +455,9 @@ def run(args):
     reuse_in_place = bool(
         args.first_result and Path(args.first_result).resolve() == paths["round1_retrieval"].resolve()
     )
+    if reuse_in_place and args.test_num:
+        paths["round1_retrieval"] = args.output_dir / "round1_retrieval_subset.json"
+        reuse_in_place = False
     output_names = [] if reuse_in_place else ["round1_retrieval"]
     if not args.first_result:
         output_names.append("round1_queries")
@@ -396,26 +475,49 @@ def run(args):
         if "{candidates}" not in template:
             raise ValueError("second-round prompt must contain {candidates}")
 
+    retrieve_first = partial(first_retrieval, retriever=retriever, fusion_method=fusion_method,
+                             top_k=top_k, parallel_queries=args.latency)
+    retrieve_second = partial(second_retrieval, retriever=retriever, fusion_method=fusion_method,
+                              top_k=top_k, parallel_queries=args.latency)
     if args.first_result:
-        first = load_first_result(args.first_result, input_path)
+        first = load_first_result(args.first_result, input_path, args.test_num)
         first["reused_from"] = args.first_result
+        runner = None
+        inputs = first["records"]
     else:
         method = "custom_multi" if args.first_mode == "multi" else "custom"
         generator = create_query_generator(llm, method, prompt_file=str(first_prompt_file))
-        queries = base.QueryGenerationRunner(generator).generate(
-            base.load_dialogue_samples(base._string_setting("input", input_path)),
-            concurrency=query_concurrency, progress=True,
+        runner = base.QueryGenerationRunner(generator)
+        inputs = base.load_dialogue_samples(base._string_setting("input", input_path))[:args.test_num or None]
+
+    if args.latency:
+        select = None
+        if not args.first_only:
+            select = partial(select_and_rewrite, llm=llm, client=build_openai_client(llm),
+                             template=template, mode=args.second_mode)
+        queries, first_records, selections, results = run_with_latency(
+            inputs, runner=runner, retrieve_first=retrieve_first, select=select, retrieve_second=retrieve_second,
         )
+    elif runner is not None:
+        queries = runner.generate(inputs, concurrency=query_concurrency, progress=True)
+
+    if runner is not None:
         query_artifact = base.build_query_artifact(
             queries, input_path=input_path, model_name=llm.model_name, model_type=llm.model_type,
             concurrency=query_concurrency, method=method, prompt_file=str(first_prompt_file),
         )
+        if args.latency:
+            base._attach_query_latency(query_artifact, [
+                record["round1_query_generation_time_sec"] for record in first_records
+            ])
         base.write_json_atomically(query_artifact, paths["round1_queries"])
-        worker = partial(first_retrieval, retriever=retriever, fusion_method=fusion_method, top_k=top_k)
-        first_records = run_batch("round1_retrieval", worker, queries, retrieval_concurrency)
+        if not args.latency:
+            first_records = run_batch("round1_retrieval", retrieve_first, queries, retrieval_concurrency)
         first = base.build_retrieval_artifact(
             first_records, input_path=paths["round1_queries"], **retrieval_settings
         )
+        if args.latency:
+            first["latency"] = base.summarize_latency(first_records, *ROUND1_LATENCY_FIELDS)
 
     first_top_k = first.get("configuration", {}).get("top_k", base.DEFAULT_TOP_K)
     first["metrics"] = recall_metrics(first["records"], first_top_k)
@@ -425,30 +527,37 @@ def run(args):
     if args.first_only:
         return
 
-    client = build_openai_client(llm)
-    worker = partial(select_and_rewrite, llm=llm, client=client, template=template, mode=args.second_mode)
-    selections = run_batch("round2_selection", worker, first["records"], query_concurrency)
-    base.write_json_atomically({
+    if not args.latency:
+        select = partial(select_and_rewrite, llm=llm, client=build_openai_client(llm),
+                         template=template, mode=args.second_mode)
+        selections = run_batch("round2_selection", select, first["records"], query_concurrency)
+    selection_artifact = {
         "configuration": {
             "source_result": str(paths["round1_retrieval"]), "mode": args.second_mode,
             "prompt_file": str(second_prompt_file), "model_name": llm.model_name,
             "model_type": llm.model_type, "temperature": llm.temperature, "concurrency": query_concurrency,
         },
         "records": selections,
-    }, paths["round2_selection"])
-    worker = partial(second_retrieval, retriever=retriever, fusion_method=fusion_method, top_k=top_k)
-    results = run_batch("round2_retrieval", worker, selections, retrieval_concurrency)
-    base.write_json_atomically({
+    }
+    if args.latency:
+        selection_artifact["latency"] = base.summarize_latency(selections, "round2_selection_time_sec")
+    base.write_json_atomically(selection_artifact, paths["round2_selection"])
+    if not args.latency:
+        results = run_batch("round2_retrieval", retrieve_second, selections, retrieval_concurrency)
+    second_artifact = {
         "configuration": retrieval_settings,
         "records": [
             {key: value for key, value in record.items()
              if key not in ("retrieval_trace", "matched_rank", "gt_case_title", "after_exclusion")}
             for record in results
         ],
-    }, paths["round2_retrieval"])
+    }
+    if args.latency:
+        second_artifact["latency"] = base.summarize_latency(results, *ROUND2_LATENCY_FIELDS)
+    base.write_json_atomically(second_artifact, paths["round2_retrieval"])
     final_metrics = recall_metrics(results, top_k)
     after_exclusion_metrics = recall_metrics([record["after_exclusion"] for record in results], top_k)
-    base.write_json_atomically({
+    final_artifact = {
         "schema_version": 1,
         "artifact_type": base.TWO_ROUND_ARTIFACT_TYPE,
         "configuration": {
@@ -475,7 +584,13 @@ def run(args):
             }
             for first_record, record in zip(first["records"], results, strict=True)
         ],
-    }, paths["final_results"])
+    }
+    if args.latency:
+        fields = ROUND2_LATENCY_FIELDS
+        if runner is not None:
+            fields = (*ROUND1_LATENCY_FIELDS, *fields, "time_to_round2_retrieval_sec")
+        final_artifact["latency"] = base.summarize_latency(results, *fields)
+    base.write_json_atomically(final_artifact, paths["final_results"])
     print("Final recall (before exclusion)", json.dumps(final_metrics), flush=True)
     print("After exclusion recall", json.dumps(after_exclusion_metrics), flush=True)
 
