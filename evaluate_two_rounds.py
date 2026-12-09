@@ -141,7 +141,7 @@ def numbered_candidates(record):
     return list(cases.values())
 
 
-def parse_second_response(response, candidate_count, mode):
+def parse_selection_response(response, candidate_count):
     if not isinstance(response, str):
         raise ValueError("second-round model returned no text")
     try:
@@ -159,6 +159,11 @@ def parse_second_response(response, candidate_count, mode):
     numbers = [number for number in numbers if 1 <= number <= candidate_count]
     if len(numbers) != len(set(numbers)):
         raise ValueError("selected_numbers contains duplicates")
+    return payload, numbers
+
+
+def parse_second_response(response, candidate_count, mode):
+    payload, numbers = parse_selection_response(response, candidate_count)
     raw_query = payload.get("query")
     if mode == "single" and not isinstance(raw_query, str):
         raise ValueError("single mode requires a query string")
@@ -167,14 +172,12 @@ def parse_second_response(response, candidate_count, mode):
     return numbers, extract_queries(json.dumps(payload, ensure_ascii=False))
 
 
-def select_and_rewrite(first, *, llm, client, template, mode):
+def select_candidates(first, *, llm, client, template, parse_response):
     record = {
         **{key: first.get(key) for key in METADATA_FIELDS},
         "candidate_cases": numbered_candidates(first),
         "selected_numbers": [],
         "selected_cases": [],
-        "query": None,
-        "queries": [],
         "model_response": None,
         "query_status": "failed",
         "query_error": None,
@@ -195,14 +198,17 @@ def select_and_rewrite(first, *, llm, client, template, mode):
     }
     prompt = PROMPT_MARKERS.sub(lambda match: fields[match.group()], template)
     record["model_prompt"] = prompt
+    model_started = time.perf_counter()
     try:
         response = _call_model(client, llm.model_name, prompt, llm.temperature, llm.model_type)
     except Exception as exc:
         record["query_error"] = f"{type(exc).__name__}: {exc}"
         return record
+    finally:
+        record["round2_model_request_time_sec"] = time.perf_counter() - model_started
     record["model_response"] = response
     try:
-        numbers, queries = parse_second_response(response, len(record["candidate_cases"]), mode)
+        numbers, fields = parse_response(response, len(record["candidate_cases"]))
     except Exception as exc:
         record["query_error"] = f"{type(exc).__name__}: {exc}"
         record["query_error_stage"] = "parse"
@@ -210,11 +216,20 @@ def select_and_rewrite(first, *, llm, client, template, mode):
     record.update(
         selected_numbers=numbers,
         selected_cases=[record["candidate_cases"][number - 1] for number in numbers],
-        query=queries[0],
-        queries=queries,
         query_status="success",
+        **fields,
     )
     return record
+
+
+def select_and_rewrite(first, *, llm, client, template, mode):
+    def parse_response(response, candidate_count):
+        numbers, queries = parse_second_response(response, candidate_count, mode)
+        return numbers, {"query": queries[0], "queries": queries}
+
+    record = select_candidates(first, llm=llm, client=client, template=template, parse_response=parse_response)
+    record.pop("round2_model_request_time_sec", None)
+    return {"query": None, "queries": [], **record}
 
 
 def fuse_final_cases(selected, traces, excluded_ids, fusion_method, top_k):
@@ -330,6 +345,19 @@ ROUND2_LATENCY_FIELDS = (
 )
 
 
+def run_first_with_latency(item, runner, retrieve_first):
+    started = time.perf_counter()
+    query, generation_time = base._generate_with_latency(runner, item)
+    retrieval_started = time.perf_counter()
+    first = retrieve_first(query)
+    finished = time.perf_counter()
+    attempted = first["retrieval_status"] != "skipped"
+    first["round1_query_generation_time_sec"] = generation_time
+    first["round1_retrieval_only_time_sec"] = finished - retrieval_started if attempted else None
+    first["time_to_round1_retrieval_sec"] = finished - started if attempted else None
+    return query, first
+
+
 def run_with_latency(inputs, *, runner, retrieve_first, select, retrieve_second):
     queries, first_records, selections, results = [], [], [], []
     successful = 0
@@ -338,14 +366,7 @@ def run_with_latency(inputs, *, runner, retrieve_first, select, retrieve_second)
         if runner is None:
             first = item
         else:
-            query, generation_time = base._generate_with_latency(runner, item)
-            retrieval_started = time.perf_counter()
-            first = retrieve_first(query)
-            finished = time.perf_counter()
-            attempted = first["retrieval_status"] != "skipped"
-            first["round1_query_generation_time_sec"] = generation_time
-            first["round1_retrieval_only_time_sec"] = finished - retrieval_started if attempted else None
-            first["time_to_round1_retrieval_sec"] = finished - started if attempted else None
+            query, first = run_first_with_latency(item, runner, retrieve_first)
             queries.append(query)
         first_records.append(first)
 
