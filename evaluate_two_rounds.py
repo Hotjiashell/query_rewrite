@@ -154,10 +154,9 @@ def parse_second_response(response, candidate_count, mode):
             raise
         payload = json.loads(fenced.group(1))
     numbers = payload.get("selected_numbers") if isinstance(payload, dict) else None
-    if not isinstance(numbers, list) or any(
-        type(number) is not int or not 1 <= number <= candidate_count for number in numbers
-    ):
-        raise ValueError("selected_numbers must contain valid candidate numbers")
+    if not isinstance(numbers, list) or any(type(number) is not int for number in numbers):
+        raise ValueError("selected_numbers must be an array of integers")
+    numbers = [number for number in numbers if 1 <= number <= candidate_count]
     if len(numbers) != len(set(numbers)):
         raise ValueError("selected_numbers contains duplicates")
     raw_query = payload.get("query")
